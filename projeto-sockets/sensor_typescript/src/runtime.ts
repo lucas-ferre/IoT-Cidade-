@@ -1,13 +1,18 @@
+import { Buffer } from 'node:buffer';
 import dgram from 'node:dgram';
 import { fleet, telemetry } from './model.ts';
 import { encodeDiscovery, encodeTelemetry } from './protobuf.ts';
 import type { Device } from './model.ts';
+
+const DISCOVERY_PROBE = Buffer.from('SMARTCITY_DISCOVERY_PROBE', 'utf8');
 
 export type Configuration = {
   gatewayHost: string; advertisedHost: string; deviceCount: number;
   telemetryPort: number; discoveryPort: number;
   telemetryIntervalMs: number; heartbeatIntervalMs: number;
   sendTimeoutMs: number; shutdownTimeoutMs: number;
+  listenProbes: boolean; probePort: number; probeGroup: string;
+  discoveryJitterMs: number;
 };
 type Sender = (data: Buffer, port: number, host: string, callback: (error: Error | null) => void) => void;
 type Logger = (entry: Record<string, unknown>) => void;
@@ -27,6 +32,13 @@ function hostSetting(env: NodeJS.ProcessEnv, name: string, fallback: string): st
   if (!/^[A-Za-z0-9._-]{1,253}$/.test(value)) throw new RangeError(`${name} must be a hostname or IPv4 address`);
   return value;
 }
+function booleanSetting(env: NodeJS.ProcessEnv, name: string, fallback: boolean): boolean {
+  const raw = env[name]?.trim().toLowerCase();
+  if (raw === undefined) return fallback;
+  if (raw === '1' || raw === 'true') return true;
+  if (raw === '0' || raw === 'false') return false;
+  throw new RangeError(`${name} must be true, false, 1 or 0`);
+}
 export function loadConfiguration(env: NodeJS.ProcessEnv = process.env): Configuration {
   return {
     gatewayHost: hostSetting(env, 'GATEWAY_HOST', 'gateway'),
@@ -38,12 +50,19 @@ export function loadConfiguration(env: NodeJS.ProcessEnv = process.env): Configu
     heartbeatIntervalMs: numberSetting(env, 'SENSOR_HEARTBEAT_INTERVAL_SECS', 10, 1, 3600) * 1000,
     sendTimeoutMs: numberSetting(env, 'TS_UDP_SEND_TIMEOUT_SECS', 1, 0.05, 10) * 1000,
     shutdownTimeoutMs: numberSetting(env, 'SENSOR_SHUTDOWN_TIMEOUT_SECS', 3, 0.1, 30) * 1000,
+    listenProbes: booleanSetting(env, 'SENSOR_MULTICAST_ENABLED', true),
+    probePort: numberSetting(env, 'SENSOR_PROBE_PORT', 5005, 0, 65535, true),
+    probeGroup: hostSetting(env, 'SENSOR_PROBE_GROUP', '239.0.0.1'),
+    discoveryJitterMs: numberSetting(env, 'SENSOR_DISCOVERY_JITTER_SECS', 2, 0, 30) * 1000,
   };
 }
 
 export class SensorRuntime {
   readonly config: Configuration;
   private readonly socket = dgram.createSocket('udp4');
+  private probeSocket?: dgram.Socket;
+  private boundProbePort = 0;
+  private probeReplyScheduled = false;
   private readonly devices: Device[];
   private readonly sender: Sender;
   private readonly logger: Logger;
@@ -62,6 +81,10 @@ export class SensorRuntime {
     this.sender = options.sender ?? ((data, port, host, callback) => this.socket.send(data, port, host, callback));
     this.logger = options.logger ?? (entry => console.log(JSON.stringify({ sensor: 'typescript', ...entry })));
     this.socket.on('error', error => this.logger({ event: 'socket_error', message: error.message }));
+  }
+
+  get activeProbePort(): number {
+    return this.boundProbePort;
   }
 
   private async send(data: Buffer, port: number, timeoutMs = this.config.sendTimeoutMs): Promise<void> {
@@ -119,6 +142,54 @@ export class SensorRuntime {
     this.timers.add(timer);
   }
 
+  private scheduleProbeReply(): void {
+    if (this.stopping || this.probeReplyScheduled) return;
+    this.probeReplyScheduled = true;
+    const jitterMs = Math.floor(Math.random() * (this.config.discoveryJitterMs + 1));
+    const timer = setTimeout(() => {
+      this.timers.delete(timer);
+      this.probeReplyScheduled = false;
+      if (this.stopping) return;
+      void this.track(this.heartbeat()).catch(error => {
+        this.logger({ event: 'probe_reply_failed', message: String(error) });
+      });
+    }, jitterMs);
+    this.timers.add(timer);
+  }
+
+  private async bindProbeListener(): Promise<void> {
+    if (!this.config.listenProbes || this.stopping) return;
+    const listener = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    listener.on('error', error => this.logger({ event: 'probe_socket_error', message: error.message }));
+    listener.on('message', data => {
+      if (data.equals(DISCOVERY_PROBE)) this.scheduleProbeReply();
+    });
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error): void => {
+          listener.removeListener('listening', onListening);
+          reject(error);
+        };
+        const onListening = (): void => {
+          listener.removeListener('error', onError);
+          resolve();
+        };
+        listener.once('error', onError);
+        listener.once('listening', onListening);
+        listener.bind(this.config.probePort);
+      });
+      if (this.config.probeGroup) {
+        try { listener.addMembership(this.config.probeGroup); }
+        catch { /* ambiente sem rota multicast continua aceitando probes UDP diretos */ }
+      }
+      this.probeSocket = listener;
+      this.boundProbePort = listener.address().port;
+    } catch (error) {
+      try { listener.close(); } catch { /* ignore */ }
+      this.logger({ event: 'probe_listener_unavailable', message: String(error) });
+    }
+  }
+
   start(): Promise<void> {
     if (this.startPromise) return this.startPromise;
     if (this.stopping) return Promise.resolve();
@@ -138,6 +209,7 @@ export class SensorRuntime {
       this.socket.once('listening', onListening);
       this.socket.bind(0);
     });
+    await this.bindProbeListener();
     await this.heartbeat();
     await this.emit();
     this.schedule(this.config.heartbeatIntervalMs, () => this.heartbeat());
@@ -157,6 +229,15 @@ export class SensorRuntime {
 
   private async drainAndClose(): Promise<void> {
     const deadline = Date.now() + this.config.shutdownTimeoutMs;
+    if (this.probeSocket) {
+      const probe = this.probeSocket;
+      this.probeSocket = undefined;
+      this.boundProbePort = 0;
+      await new Promise<void>(resolve => {
+        try { probe.close(resolve); }
+        catch { resolve(); }
+      });
+    }
     let drainTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([

@@ -1,29 +1,22 @@
+FROM python:3.11-slim AS proto
+RUN python -m pip install --no-cache-dir "grpcio-tools>=1.70.0,<2.0" "protobuf>=6.30.0,<7.0"
+WORKDIR /proto
+COPY ./common/messages.proto ./messages.proto
+RUN mkdir -p /out && python -m grpc_tools.protoc -I=. --python_out=/out ./messages.proto
+
 FROM python:3.11-slim
-
-# 1. Instala dependências do sistema operacional para compilação do Protobuf
-RUN apt-get update && apt-get install -y \
-    protobuf-compiler \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /app
 
-# 2. Instala as dependências diretas declaradas pelo dashboard
 COPY ./client/requirements.txt ./client/requirements.txt
 RUN python -m pip install --no-cache-dir --requirement ./client/requirements.txt \
-    && python -m pip check
+    && python -m pip check \
+    && useradd --system --uid 10007 --create-home dashboard
 
-# 3. Copia o código da interface e o esquema centralizado (Single Source of Truth)
 COPY ./client ./client
-COPY ./common ./common
+COPY --from=proto /out/messages_pb2.py ./client/messages_pb2.py
+RUN chown -R 10007:10007 /app
 
-# 4. Compila o contrato .proto injetando os módulos Python na pasta do cliente
-RUN protoc -I=./common --python_out=./client ./common/messages.proto
-
-# 5. Define a pasta de trabalho apontando para a aplicação final
 WORKDIR /app/client
-
-# Expõe a porta de comunicação de rede do Streamlit
+USER dashboard
 EXPOSE 8501
-
-# Ponto de entrada iniciando o servidor web nativo acessível externamente
-CMD ["streamlit", "run", "app.py", "--server.port=8501", "--server.address=0.0.0.0"]
+CMD ["python", "entrypoint.py"]

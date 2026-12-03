@@ -42,7 +42,8 @@ local CONTROL_COMMAND_MAX_AGE_SECS = math.max(
     1.0, tonumber(os.getenv("CONTROL_COMMAND_MAX_AGE_SECS") or "300") or 300.0)
 local CONTROL_COMMAND_MAX_FUTURE_SKEW_SECS = math.max(
     0.0, tonumber(os.getenv("CONTROL_COMMAND_MAX_FUTURE_SKEW_SECS") or "30") or 30.0)
-local MANUAL_OVERRIDE_SECS        = 30.0
+local COMMAND_REPLAY_WINDOW_SECS = CONTROL_COMMAND_MAX_AGE_SECS + CONTROL_COMMAND_MAX_FUTURE_SKEW_SECS + 1.0
+local MAX_RECENT_COMMANDS        = 4096
 local THRESHOLD_SCAN_INTERVAL_SECS   = 1.0
 local THRESHOLD_EVENT_COOLDOWN_SECS  = 3.0
 local LUMINOSITY_LOW_THRESHOLD    = tonumber(os.getenv("LUMINOSITY_LOW_THRESHOLD")    or "80")
@@ -83,7 +84,6 @@ for idx = 1, DEVICE_COUNT do
         next_jitter_secs     = math.random() * TELEMETRY_JITTER_SECS,
         next_threshold_check = 0,
         last_threshold_send  = 0,
-        manual_until         = 0,
         energy_kwh           = 0.0,
         energy_updated_at    = socket.gettime(),
         energy_status        = "STATUS_ON",
@@ -151,8 +151,10 @@ local function queue_size(q)
 end
 
 -- Filas globais (dependem das helpers acima)
-local udp_retry_queue    = new_queue()  -- reenvios UDP pendentes
+local udp_retry_queue     = new_queue()  -- reenvios UDP pendentes
 local pending_discoveries = new_queue() -- respostas de probe pendentes
+local recent_commands     = {}
+local recent_commands_len = 0
 local gateway_dns = {
     ip            = nil,
     expires_at    = 0,
@@ -226,13 +228,6 @@ local function resolve_gateway_ip(current_time, force_refresh)
     return nil, err_msg
 end
 
-local function random_device_status()
-    local roll = math.random(1, 100)
-    if roll <= 78 then return "STATUS_ON"  end
-    if roll <= 90 then return "STATUS_OFF" end
-    return "STATUS_ERROR"
-end
-
 local function send_udp_nonblocking(bytes, port, channel)
     local gateway_ip, resolve_err = resolve_gateway_ip(socket.gettime(), false)
     local ok, err
@@ -270,13 +265,13 @@ local function send_udp_nonblocking(bytes, port, channel)
     return false, err
 end
 
-local function process_udp_retry_queue(current_time)
+local function process_udp_retry_queue(current_time, force_flush)
     local processed = 0
     while not queue_empty(udp_retry_queue) and processed < UDP_RETRY_BATCH_SIZE do
         local entry = queue_peek(udp_retry_queue)
         -- A fila é aproximadamente FIFO por tempo: se o head não está pronto,
         -- entradas posteriores também não estão (mesma base de backoff).
-        if current_time < entry.next_retry_at then break end
+        if not force_flush and current_time < entry.next_retry_at then break end
 
         dequeue(udp_retry_queue)
         processed = processed + 1
@@ -345,6 +340,9 @@ local function recv_exact(client, n)
             if err ~= "timeout" then break end
 
         else
+            if received == 0 and err == "closed" then
+                return nil, "eof"
+            end
             return nil, string.format(
                 "recv_exact: erro após %d/%d bytes — %s",
                 received, n, err or "conexão encerrada")
@@ -414,10 +412,6 @@ end
 
 local function send_metrics_payload(device, trigger_reason, metrics_override)
     local sample_time = socket.gettime()
-    LampMetrics.update_energy(device, sample_time)
-    if not trigger_reason and socket.gettime() >= device.manual_until then
-        device.status = random_device_status()
-    end
     LampMetrics.update_energy(device, sample_time)
 
     local current_time = os.time()
@@ -576,18 +570,31 @@ local function send_control_response(client, cmd, success, message, target)
     return true
 end
 
+local function prune_recent_commands(current_time)
+    for command_id, applied_at in pairs(recent_commands) do
+        if (current_time - applied_at) >= COMMAND_REPLAY_WINDOW_SECS then
+            recent_commands[command_id] = nil
+            recent_commands_len = recent_commands_len - 1
+        end
+    end
+end
+
 local function handle_control_command(client)
     local peer_ip, peer_port = client:getpeername()
-    print(string.format("[Sensor Lua:TCP] Conexão estabelecida com %s:%s", peer_ip, peer_port))
 
     client:settimeout(TCP_READ_TIMEOUT_SECS)
 
     local header_data, header_err = recv_exact(client, 4)
     if not header_data then
-        print(string.format("[Sensor Lua:Erro] Falha no cabeçalho TCP: %s", header_err or "desconhecido"))
+        if header_err ~= "eof" then
+            print(string.format("[Sensor Lua:Erro] Falha no cabeçalho TCP (%s:%s): %s",
+                  tostring(peer_ip), tostring(peer_port), header_err or "desconhecido"))
+        end
         client:close()
         return
     end
+
+    print(string.format("[Sensor Lua:TCP] Conexão estabelecida com %s:%s", peer_ip, peer_port))
 
     local msg_len = string.unpack(">I4", header_data)
     if msg_len <= 0 or msg_len > MAX_TCP_FRAME_BYTES then
@@ -615,6 +622,15 @@ local function handle_control_command(client)
         "[Sensor Lua:Controle] Frame ID '%s' desserializado.", cmd.command_id or "<sem-id>"))
 
     local target, target_status, validation_error = validate_control_command(cmd)
+    local now_mono = socket.gettime()
+    if not validation_error then
+        prune_recent_commands(now_mono)
+        if recent_commands[cmd.command_id] ~= nil then
+            validation_error = "command_id já processado."
+        elseif recent_commands_len >= MAX_RECENT_COMMANDS then
+            validation_error = "limite de comandos recentes atingido; tente novamente mais tarde."
+        end
+    end
     if validation_error then
         print(string.format(
             "[Sensor Lua:Controle] Comando '%s' rejeitado: %s",
@@ -625,12 +641,14 @@ local function handle_control_command(client)
         return
     end
 
+    recent_commands[cmd.command_id] = now_mono
+    recent_commands_len = recent_commands_len + 1
+
     if cmd.update_status then
         local change_time = socket.gettime()
         LampMetrics.update_energy(target, change_time)
         target.status       = target_status
         LampMetrics.update_energy(target, change_time)
-        target.manual_until = socket.gettime() + MANUAL_OVERRIDE_SECS
         print("[Sensor Lua:Atuação] -> Status: " .. target.status)
     end
 
@@ -775,12 +793,13 @@ end
 print("[Sensor Lua:Teardown] Emitindo DiscoveryResponse final com STATUS_OFF...")
 send_discovery_response()
 
--- Tenta drenar a fila de retransmissão antes de fechar os sockets
--- (máximo 3 tentativas × 50ms = 150ms de atraso adicional no teardown)
-for _ = 1, 3 do
+-- Tenta drenar imediatamente a fila de retransmissão antes de fechar os sockets
+for _ = 1, 8 do
     if queue_empty(udp_retry_queue) then break end
-    process_udp_retry_queue(socket.gettime())
-    socket.sleep(0.05)
+    process_udp_retry_queue(socket.gettime(), true)
+    if not queue_empty(udp_retry_queue) then
+        socket.sleep(0.05)
+    end
 end
 
 -- Fecha sockets em ordem inversa de dependência

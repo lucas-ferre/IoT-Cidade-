@@ -10,6 +10,7 @@ from contextlib import suppress
 import importlib.util
 from pathlib import Path
 import sys
+import socket
 import tempfile
 import time
 import unittest
@@ -75,6 +76,20 @@ class SystemFixture:
             transport, _ = await loop.create_datagram_endpoint(factory, local_addr=("127.0.0.1", 0))
             self.transports.append(transport)
             ports[name] = transport.get_extra_info("sockname")[1]
+        self.relayed_probes = asyncio.Queue()
+
+        class ProbeCollector(asyncio.DatagramProtocol):
+            def __init__(self, sink):
+                self.sink = sink
+
+            def datagram_received(self, data, address):
+                self.sink.put_nowait((data, address))
+
+        probe_transport, _ = await loop.create_datagram_endpoint(
+            lambda: ProbeCollector(self.relayed_probes), local_addr=("127.0.0.1", 0)
+        )
+        self.transports.append(probe_transport)
+        self.sensor_probe_port = probe_transport.get_extra_info("sockname")[1]
         sensor = await asyncio.start_server(self.sensor_control, "127.0.0.1", 0)
         backend = await asyncio.start_server(gateway.handle_client_request, "127.0.0.1", 0)
         self.servers.extend((sensor, backend))
@@ -91,8 +106,9 @@ class SystemFixture:
                       SensorProfile("parking_", "sensor_estacionamento", pb.DEVICE_TYPE_PARKING_SENSOR, self.sensor_port),
                       SensorProfile("water_", "sensor_agua", pb.DEVICE_TYPE_WATER_SENSOR, self.sensor_port),
                       SensorProfile("waste_", "sensor_lixeiras", pb.DEVICE_TYPE_WASTE_SENSOR, 0)),
-            telemetry_port=0, discovery_port=0, control_port=self.control_port,
+            telemetry_port=0, discovery_port=0, control_port=self.control_port, probe_port=0,
             gateway_telemetry_port=ports["telemetry"], gateway_discovery_port=ports["discovery"],
+            sensor_probe_targets=(("127.0.0.1", self.sensor_probe_port),),
             directory=HostDirectory([], fixed=fixed), limits=self.limits,
             bind_host="127.0.0.1", audit_sink=self.audit.append,
         )
@@ -388,6 +404,20 @@ class SystemIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(system.acknowledgements[0].command_id, command.command_id)
         finally:
             client.close()
+
+    async def test_gateway_discovery_probe_crosses_sensor_hub_to_frontend_listener(self):
+        system = self.system
+        with patch.multiple(
+            gateway,
+            DISCOVERY_PROBE_TARGETS=(f"127.0.0.1:{system.sensor_hub.probe_port}",),
+            DISCOVERY_PROBE_MULTICAST_ENABLED=False,
+        ):
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe_sock:
+                dispatched = await gateway.send_discovery_probes_once(probe_sock)
+        self.assertEqual(dispatched, 1)
+        payload, _ = await asyncio.wait_for(system.relayed_probes.get(), 1.0)
+        self.assertEqual(payload, gateway.DISCOVERY_PROBE_PAYLOAD)
+        self.assertTrue(any(entry.get("reason") == "discovery_probe" for entry in system.audit))
 
 
 if __name__ == "__main__":

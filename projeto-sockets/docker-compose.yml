@@ -14,6 +14,12 @@ services:
       HUB_RATE_PER_SECOND: "${HUB_RATE_PER_SECOND:-120}"
       HUB_RATE_BURST: "${HUB_RATE_BURST:-240}"
       HUB_DEVICE_TTL_SECS: "${HUB_DEVICE_TTL_SECS:-120}"
+      HUB_UDP_MAX_BYTES: "${UDP_MAX_DATAGRAM_BYTES:-16384}"
+      HUB_TCP_MAX_FRAME_BYTES: "${TCP_MAX_FRAME_BYTES:-1048576}"
+      HUB_MESSAGE_MAX_AGE_SECS: "${MESSAGE_MAX_AGE_SECS:-86400}"
+      HUB_MESSAGE_MAX_FUTURE_SKEW_SECS: "${MESSAGE_MAX_FUTURE_SKEW_SECS:-300}"
+      MAX_METRICS_PER_PAYLOAD: "${MAX_METRICS_PER_PAYLOAD:-64}"
+      MULTICAST_TTL: "${MULTICAST_TTL:-1}"
     depends_on:
       gateway:
         condition: service_healthy
@@ -40,6 +46,10 @@ services:
       HUB_ID: hub_acesso
       ACCESS_ALLOWED_HOSTS: "${ACCESS_ALLOWED_HOSTS:-dashboard}"
       HUB_MAX_CLIENTS: "${HUB_MAX_CLIENTS:-64}"
+      HUB_TCP_MAX_FRAME_BYTES: "${TCP_MAX_FRAME_BYTES:-1048576}"
+      HUB_MESSAGE_MAX_AGE_SECS: "${MESSAGE_MAX_AGE_SECS:-86400}"
+      HUB_MESSAGE_MAX_FUTURE_SKEW_SECS: "${MESSAGE_MAX_FUTURE_SKEW_SECS:-300}"
+      OLAP_MAX_QUERY_WINDOW_SECS: "${OLAP_MAX_QUERY_WINDOW_SECS:-2592000}"
     depends_on:
       gateway:
         condition: service_healthy
@@ -54,13 +64,12 @@ services:
       start_period: 5s
 
   # ==================================================================
-  # 1. GATEWAY INTELIGENTE (HUB COORDENADOR)
+  # 1. GATEWAY INTELIGENTE (COORDENADOR CENTRAL)
   # ==================================================================
   gateway:
     build:
       context: .
       dockerfile: gateway/Dockerfile
-    container_name: gateway
     volumes:
       - gateway_db:/app/gateway/db
     environment:
@@ -73,8 +82,10 @@ services:
       TELEMETRY_BATCH_MAX_ROWS: "${TELEMETRY_BATCH_MAX_ROWS:-500}"
       TELEMETRY_BATCH_FLUSH_INTERVAL_SECS: "${TELEMETRY_BATCH_FLUSH_INTERVAL_SECS:-1.0}"
       TELEMETRY_SHUTDOWN_TIMEOUT_SECS: "${TELEMETRY_SHUTDOWN_TIMEOUT_SECS:-20}"
+      TELEMETRY_REORDER_WINDOW_SECS: "${TELEMETRY_REORDER_WINDOW_SECS:-0}"
       DISCOVERY_MAX_IN_FLIGHT: "${DISCOVERY_MAX_IN_FLIGHT:-256}"
       DISCOVERY_PROBE_INTERVAL_SECS: "${DISCOVERY_PROBE_INTERVAL_SECS:-15}"
+      DISCOVERY_PROBE_TARGETS: "${DISCOVERY_PROBE_TARGETS:-hub_sensores}"
       MULTICAST_TTL: "${MULTICAST_TTL:-1}"
       DEVICE_OFFLINE_TIMEOUT_SECS: "${DEVICE_OFFLINE_TIMEOUT_SECS:-45}"
       DEVICE_OFFLINE_CHECK_INTERVAL_SECS: "${DEVICE_OFFLINE_CHECK_INTERVAL_SECS:-5}"
@@ -103,8 +114,6 @@ services:
     networks:
       - gateway_backend
     restart: always
-    # SIGTERM interrompe entradas e drena a fila antes de fechar o SQLite.
-    # A margem inclui os 20s de drenagem e o timeout de escrita do banco.
     stop_grace_period: 45s
     healthcheck:
       test: [
@@ -123,23 +132,19 @@ services:
     build:
       context: .
       dockerfile: sensor_c/Dockerfile
-    container_name: sensor_clima
     environment:
       C_DEVICE_COUNT: "${C_DEVICE_COUNT:-12}"
       GATEWAY_HOST: hub_sensores
+      SENSOR_HEARTBEAT_INTERVAL_SECS: "${SENSOR_HEARTBEAT_INTERVAL_SECS:-10}"
+      SENSOR_HEARTBEAT_JITTER_SECS: "${SENSOR_HEARTBEAT_JITTER_SECS:-2}"
     depends_on:
       hub_sensores:
         condition: service_healthy
     networks:
       - smart_city_net
     restart: on-failure
-    # sig_atomic_t keep_running + sigaction(SIGTERM) garantem saída limpa em < 1s.
     stop_grace_period: 5s
     healthcheck:
-      # O sensor C não expõe nenhuma porta TCP (não controlável).
-      # kill -0 verifica se PID 1 existe e está responsivo a sinais —
-      # mais robusto que inspecionar /proc/1/cmdline, que passaria para
-      # qualquer processo cujo nome contenha "sensor_c".
       test: ["CMD-SHELL", "kill -0 1"]
       interval: 10s
       timeout: 3s
@@ -153,10 +158,11 @@ services:
     build:
       context: .
       dockerfile: sensor_lua/Dockerfile
-    container_name: sensor_posto
     environment:
       LUA_DEVICE_COUNT: "${LUA_DEVICE_COUNT:-9}"
       GATEWAY_HOST: hub_sensores
+      SENSOR_HEARTBEAT_INTERVAL_SECS: "${SENSOR_HEARTBEAT_INTERVAL_SECS:-10}"
+      SENSOR_HEARTBEAT_JITTER_SECS: "${SENSOR_HEARTBEAT_JITTER_SECS:-2}"
       CONTROL_COMMAND_MAX_AGE_SECS: "${CONTROL_COMMAND_MAX_AGE_SECS:-300}"
       CONTROL_COMMAND_MAX_FUTURE_SKEW_SECS: "${CONTROL_COMMAND_MAX_FUTURE_SKEW_SECS:-30}"
     depends_on:
@@ -165,12 +171,9 @@ services:
     networks:
       - smart_city_net
     restart: on-failure
-    # posix.signal(SIGTERM) via luaposix seta keep_running=false;
-    # teardown envia STATUS_OFF e fecha sockets em < 1s.
     stop_signal: SIGTERM
     stop_grace_period: 5s
     healthcheck:
-      # CONTROL_TCP_PORT = 5006 (sensor_lua/sensor.lua)
       test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/5006'"]
       interval: 10s
       timeout: 3s
@@ -184,10 +187,11 @@ services:
     build:
       context: .
       dockerfile: sensor_java/Dockerfile
-    container_name: sensor_semaforo
     environment:
       JAVA_DEVICE_COUNT: "${JAVA_DEVICE_COUNT:-9}"
       GATEWAY_HOST: hub_sensores
+      SENSOR_HEARTBEAT_INTERVAL_SECS: "${SENSOR_HEARTBEAT_INTERVAL_SECS:-10}"
+      SENSOR_HEARTBEAT_JITTER_SECS: "${SENSOR_HEARTBEAT_JITTER_SECS:-2}"
       CONTROL_COMMAND_MAX_AGE_SECS: "${CONTROL_COMMAND_MAX_AGE_SECS:-300}"
       CONTROL_COMMAND_MAX_FUTURE_SKEW_SECS: "${CONTROL_COMMAND_MAX_FUTURE_SKEW_SECS:-30}"
     depends_on:
@@ -196,8 +200,6 @@ services:
     networks:
       - smart_city_net
     restart: on-failure
-    # Thread.interrupt() propaga para os loops de telemetria e TCP,
-    # encerrando ordenadamente em < 1s.
     stop_grace_period: 5s
     healthcheck:
       test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/5003'"]
@@ -213,11 +215,12 @@ services:
     build:
       context: .
       dockerfile: sensor_python/Dockerfile
-    container_name: sensor_camera
     environment:
       PYTHONUNBUFFERED: "1"
       CAMERA_DEVICE_COUNT: "${CAMERA_DEVICE_COUNT:-9}"
       GATEWAY_HOST: hub_sensores
+      SENSOR_HEARTBEAT_INTERVAL_SECS: "${SENSOR_HEARTBEAT_INTERVAL_SECS:-10}"
+      SENSOR_HEARTBEAT_JITTER_SECS: "${SENSOR_HEARTBEAT_JITTER_SECS:-2}"
       CONTROL_COMMAND_MAX_AGE_SECS: "${CONTROL_COMMAND_MAX_AGE_SECS:-300}"
       CONTROL_COMMAND_MAX_FUTURE_SKEW_SECS: "${CONTROL_COMMAND_MAX_FUTURE_SKEW_SECS:-30}"
     depends_on:
@@ -226,7 +229,6 @@ services:
     networks:
       - smart_city_net
     restart: on-failure
-    # signal.signal(SIGTERM) seta shutdown_event; threads encerram em < 1s.
     stop_grace_period: 5s
     healthcheck:
       test: [
@@ -245,7 +247,6 @@ services:
     build:
       context: .
       dockerfile: sensor_go/Dockerfile
-    container_name: sensor_estacionamento
     environment:
       GO_PARKING_DEVICE_COUNT: "${GO_PARKING_DEVICE_COUNT:-9}"
       GATEWAY_HOST: hub_sensores
@@ -267,6 +268,9 @@ services:
       retries: 3
       start_period: 5s
 
+  # ==================================================================
+  # 7. ÁGUA E SANEAMENTO (NÓ RUST - CONTROLÁVEL)
+  # ==================================================================
   sensor_agua:
     build:
       context: .
@@ -276,6 +280,8 @@ services:
       SENSOR_HOSTNAME: sensor_agua
       RUST_WATER_DEVICE_COUNT: "${RUST_WATER_DEVICE_COUNT:-9}"
       SENSOR_HEARTBEAT_INTERVAL_SECS: "${SENSOR_HEARTBEAT_INTERVAL_SECS:-10}"
+      SENSOR_HEARTBEAT_JITTER_SECS: "${SENSOR_HEARTBEAT_JITTER_SECS:-2}"
+      SENSOR_DISCOVERY_JITTER_SECS: "${SENSOR_DISCOVERY_JITTER_SECS:-2}"
     depends_on:
       hub_sensores:
         condition: service_healthy
@@ -289,6 +295,9 @@ services:
       retries: 3
       start_period: 5s
 
+  # ==================================================================
+  # 8. LIXEIRAS INTELIGENTES (NÓ TYPESCRIPT - CONTÍNUO)
+  # ==================================================================
   sensor_lixeiras:
     build:
       context: .
@@ -297,13 +306,24 @@ services:
       GATEWAY_HOST: hub_sensores
       SENSOR_HOSTNAME: sensor_lixeiras
       TS_WASTE_DEVICE_COUNT: "${TS_WASTE_DEVICE_COUNT:-9}"
+      SENSOR_HEARTBEAT_INTERVAL_SECS: "${SENSOR_HEARTBEAT_INTERVAL_SECS:-10}"
+      SENSOR_DISCOVERY_JITTER_SECS: "${SENSOR_DISCOVERY_JITTER_SECS:-2}"
     depends_on:
       hub_sensores:
         condition: service_healthy
     networks: [smart_city_net]
     restart: on-failure
     stop_grace_period: 10s
+    healthcheck:
+      test: ["CMD-SHELL", "kill -0 1"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
 
+  # ==================================================================
+  # 9. SIMULADOR INVASOR (OPT-IN SECURITY TEST)
+  # ==================================================================
   sensor_invasor:
     profiles: [security-test]
     build:
@@ -324,14 +344,19 @@ services:
     networks: [smart_city_net]
     restart: "no"
 
-  # CLIENTE ANALÍTICO (DASHBOARD STREAMLIT)
+  # ==================================================================
+  # 10. CLIENTE ANALÍTICO (DASHBOARD STREAMLIT)
+  # ==================================================================
   dashboard:
     build:
       context: .
       dockerfile: client/Dockerfile
-    container_name: dashboard
     environment:
       GATEWAY_HOST: hub_acesso
+      CODESPACES: "${CODESPACES:-}"
+      DASHBOARD_ENABLE_CORS: "${DASHBOARD_ENABLE_CORS:-}"
+      DASHBOARD_ENABLE_XSRF_PROTECTION: "${DASHBOARD_ENABLE_XSRF_PROTECTION:-}"
+      STREAMLIT_BROWSER_GATHER_USAGE_STATS: "false"
     ports:
       - "${BIND_ADDRESS:-127.0.0.1}:8501:8501"
     depends_on:
@@ -344,7 +369,7 @@ services:
     healthcheck:
       test: [
         "CMD-SHELL",
-        "python -c 'import socket; s=socket.socket(socket.AF_INET, socket.SOCK_STREAM); s.settimeout(1.0); s.connect((\"127.0.0.1\", 8501)); s.close()' || exit 1"
+        "python -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8501/_stcore/health\", timeout=2).read()' || exit 1"
       ]
       interval: 10s
       timeout: 3s

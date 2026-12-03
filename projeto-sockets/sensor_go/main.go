@@ -38,6 +38,7 @@ const (
 	maxFrequencySecs     = int32(60)
 	maxFrameBytes        = uint32(1024 * 1024)
 	maxControlClients    = 32
+	maxRecentCommands    = 4096
 	maxCommandAge        = 5 * time.Minute
 	maxCommandFutureSkew = time.Minute
 	commandReplayWindow  = 10 * time.Minute
@@ -283,6 +284,9 @@ func (f *fleet) applyCommand(command *smartcitypb.ConfigCommand, now time.Time) 
 	}
 	if _, duplicate := f.recentCommands[command.GetCommandId()]; duplicate {
 		return snapshotOf(device), fmt.Errorf("command_id já processado: %s", command.GetCommandId())
+	}
+	if len(f.recentCommands) >= maxRecentCommands {
+		return snapshotOf(device), errors.New("limite de comandos recentes atingido; aguarde")
 	}
 
 	if command.GetUpdateStatus() {

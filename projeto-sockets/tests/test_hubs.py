@@ -15,8 +15,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.append(str(ROOT / "gateway"))
 
-from hubs.common import Audit, HostDirectory, Limits, RateLimiter, pb, read_frame, write_frame
-from hubs.main import AccessHub, SensorHub, SensorProfile
+from hubs.common import (
+    DISCOVERY_PROBE_PAYLOAD,
+    Audit,
+    HostDirectory,
+    Limits,
+    RateLimiter,
+    pb,
+    read_frame,
+    write_frame,
+)
+from hubs.main import AccessHub, SensorHub, SensorProfile, check_hub_health
+import tempfile
 
 
 class DatagramCollector(asyncio.DatagramProtocol):
@@ -37,7 +47,7 @@ class SensorHubTests(unittest.IsolatedAsyncioTestCase):
         self.ack_mismatch = False
         self.limits = Limits(request_timeout=0.5)
         loop = asyncio.get_running_loop()
-        for name in ("telemetry", "discovery"):
+        for name in ("telemetry", "discovery", "probe_relay"):
             collector = DatagramCollector()
             transport, _ = await loop.create_datagram_endpoint(lambda collector=collector: collector, local_addr=("127.0.0.1", 0))
             self.transports.append(transport)
@@ -48,8 +58,9 @@ class SensorHubTests(unittest.IsolatedAsyncioTestCase):
         self.sensor_port = sensor.sockets[0].getsockname()[1]
         directory = HostDirectory([], fixed={"gateway": {"127.0.0.1"}, "sensor_camera": {"127.0.0.1"}})
         self.hub = SensorHub(profiles=(SensorProfile("camera_", "sensor_camera", 4, self.sensor_port),),
-                             telemetry_port=0, discovery_port=0, control_port=0,
+                             telemetry_port=0, discovery_port=0, control_port=0, probe_port=0,
                              gateway_telemetry_port=self.telemetry_port, gateway_discovery_port=self.discovery_port,
+                             sensor_probe_targets=(("127.0.0.1", self.probe_relay_port),),
                              directory=directory, limits=self.limits, bind_host="127.0.0.1", audit_sink=self.audit.append)
         await self.hub.start()
         self.sender, _ = await loop.create_datagram_endpoint(asyncio.DatagramProtocol, local_addr=("127.0.0.1", 0))
@@ -222,6 +233,23 @@ class SensorHubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await reader.read(), b"")
         self.assertEqual(self.hub.active_clients, 0)
 
+    async def test_authorized_gateway_probe_is_relayed_and_foreign_or_invalid_probes_are_rejected(self):
+        self.sender.sendto(DISCOVERY_PROBE_PAYLOAD, ("127.0.0.1", self.hub.probe_port))
+        relayed, _ = await asyncio.wait_for(self.probe_relay_collector.queue.get(), 1.0)
+        self.assertEqual(relayed, DISCOVERY_PROBE_PAYLOAD)
+        self.assertTrue(any(entry.get("reason") == "discovery_probe" for entry in self.audit))
+
+        self.sender.sendto(b"INVALID_PROBE", ("127.0.0.1", self.hub.probe_port))
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(self.probe_relay_collector.queue.get(), 0.06)
+        self.assertTrue(any(entry.get("reason") == "invalid_probe_payload" for entry in self.audit))
+
+        self.hub.directory.addresses["gateway"] = {"127.0.0.2"}
+        self.sender.sendto(DISCOVERY_PROBE_PAYLOAD, ("127.0.0.1", self.hub.probe_port))
+        with self.assertRaises(asyncio.TimeoutError):
+            await asyncio.wait_for(self.probe_relay_collector.queue.get(), 0.06)
+        self.assertTrue(any(entry.get("reason") == "unauthorized_probe_source" for entry in self.audit))
+
 
 class AccessHubTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -363,6 +391,21 @@ class AccessHubTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await reader.read(), b"")
         self.assertEqual(self.hub.active_clients, 0)
 
+    async def test_custom_query_window_limit_is_honored(self):
+        self.hub.limits = replace(self.limits, max_query_window=120)
+        reader, writer = await self.connect()
+        too_wide = self.request(
+            type=pb.REQUEST_TYPE_ANALYTICS_QUERY,
+            query_metric="temperature",
+            query_op=pb.OP_AVERAGE,
+            start_timestamp=1000,
+            end_timestamp=1121,
+        )
+        response = await self.exchange(reader, writer, too_wide)
+        self.assertFalse(response.success)
+        self.assertIn("query_window_too_large", response.message)
+        self.assertEqual(self.connections, 0)
+
 
 class HubUtilityTests(unittest.TestCase):
     def test_audit_counts_every_packet_but_bounds_repeated_logs(self):
@@ -389,6 +432,35 @@ class HubUtilityTests(unittest.TestCase):
         self.assertEqual(profiles["water_"].device_type, 7)
         self.assertEqual(profiles["waste_"].device_type, 8)
         self.assertEqual(profiles["waste_"].control_port, 0)
+
+    def test_passive_proc_healthcheck_verifies_tcp_and_udp_without_opening_sockets(self):
+        with tempfile.TemporaryDirectory() as proc_dir:
+            proc_path = Path(proc_dir)
+            # 5010=0x1392, 5001=0x1389 (state 0A = TCP_LISTEN)
+            (proc_path / "tcp").write_text(
+                "  sl  local_address rem_address   st tx_queue rx_queue\n"
+                "   0: 00000000:1392 00000000:0000 0A 00000000:00000000\n"
+                "   1: 00000000:1389 00000000:0000 0A 00000000:00000000\n",
+                encoding="ascii",
+            )
+            # 5000=0x1388, 5002=0x138A, 5005=0x138D
+            (proc_path / "udp").write_text(
+                "  sl  local_address rem_address   st tx_queue rx_queue\n"
+                "   0: 00000000:1388 00000000:0000 07 00000000:00000000\n"
+                "   1: 00000000:138A 00000000:0000 07 00000000:00000000\n"
+                "   2: 00000000:138D 00000000:0000 07 00000000:00000000\n",
+                encoding="ascii",
+            )
+            check_hub_health("sensores", proc_net_dir=proc_path)
+            check_hub_health("acesso", proc_net_dir=proc_path)
+
+            (proc_path / "udp").write_text(
+                "  sl  local_address rem_address   st tx_queue rx_queue\n"
+                "   0: 00000000:1388 00000000:0000 07 00000000:00000000\n",
+                encoding="ascii",
+            )
+            with self.assertRaises(RuntimeError):
+                check_hub_health("sensores", proc_net_dir=proc_path)
 
 
 class HostDirectoryTests(unittest.IsolatedAsyncioTestCase):

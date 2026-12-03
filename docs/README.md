@@ -29,6 +29,8 @@ Os arquivos que definem o comportamento observável do sistema são:
 - [`gateway/analytics.py`](../projeto-sockets/gateway/analytics.py), cálculos puros
   de rollup, seleção de fonte e amostragem;
 - [`client/app.py`](../projeto-sockets/client/app.py), dashboard Streamlit;
+- [`client/city_map.py`](../projeto-sockets/client/city_map.py), gêmeo digital
+  costeiro 2.5D ("Nova Fortaleza") em Pydeck/Deck.gl sem dependência de tiles externos;
 - [`client/metric_catalog.py`](../projeto-sockets/client/metric_catalog.py),
   nomes, unidades e associação de métricas a cada tipo de dispositivo;
 - [`hubs/main.py`](../projeto-sockets/hubs/main.py) e
@@ -53,10 +55,10 @@ portas. Os padrões representam 66 dispositivos em sete linguagens; o invasor
 não participa da execução normal.
 
 A autorização dos hubs usa serviço DNS, IPv4 observado e perfil de dispositivo.
-O protocolo continua sem credencial ou assinatura criptográfica. Heartbeats
-recuperam presença; o multicast do gateway na backend não atravessa
-automaticamente para a frontend. Consulte Arquitetura e Segurança antes de
-modificar essas fronteiras.
+O protocolo continua sem credencial ou assinatura criptográfica. Heartbeats e o
+relay autenticado de probes pelo `hub_sensores` recuperam presença sem expor o
+gateway à rede frontend. Consulte Arquitetura e Segurança antes de modificar
+essas fronteiras.
 
 ## Fontes de verdade
 

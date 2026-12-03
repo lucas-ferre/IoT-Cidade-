@@ -22,7 +22,8 @@ async function waitFor(check: () => boolean, timeout = 1000): Promise<void> {
   }
 }
 const base = () => ({ ...loadConfiguration({}), gatewayHost: '127.0.0.1',
-  telemetryIntervalMs: 20, heartbeatIntervalMs: 30, sendTimeoutMs: 100, shutdownTimeoutMs: 300 });
+  telemetryIntervalMs: 20, heartbeatIntervalMs: 30, sendTimeoutMs: 100, shutdownTimeoutMs: 300,
+  listenProbes: false });
 const quiet = (): void => {};
 
 test('configuration rejects non-finite intervals, invalid counts/ports and blank hosts', () => {
@@ -128,4 +129,34 @@ test('shutdown deadline cancels pending send timers even when their timeout is m
   const eventCount = entries.length;
   await sleep(80);
   assert.equal(entries.length, eventCount, 'no delayed callback or timer survives close');
+});
+
+test('discovery probe triggers coalesced re-announcement without duplicating in-flight jitter', async t => {
+  const discovery = await receiver();
+  const telemetry = await receiver();
+  const runtime = new SensorRuntime({
+    ...base(),
+    deviceCount: 2,
+    discoveryPort: discovery.port,
+    telemetryPort: telemetry.port,
+    heartbeatIntervalMs: 60_000,
+    telemetryIntervalMs: 60_000,
+    listenProbes: true,
+    probePort: 0,
+    probeGroup: '',
+    discoveryJitterMs: 15,
+  }, { logger: quiet });
+  const sender = dgram.createSocket('udp4');
+  t.after(async () => {
+    sender.close();
+    await runtime.stop();
+    discovery.socket.close();
+    telemetry.socket.close();
+  });
+  await runtime.start();
+  await waitFor(() => discovery.packets.length === 2 && runtime.activeProbePort > 0);
+  for (let i = 0; i < 4; i++) {
+    sender.send(Buffer.from('SMARTCITY_DISCOVERY_PROBE'), runtime.activeProbePort, '127.0.0.1');
+  }
+  await waitFor(() => discovery.packets.length === 4);
 });

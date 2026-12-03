@@ -1,3 +1,5 @@
+#define _DEFAULT_SOURCE
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +18,14 @@
 #include "messages.pb-c.h"
 #include "environment.h"
 
-#define DEFAULT_GATEWAY_HOST  "gateway"
+#ifndef IP_ADD_MEMBERSHIP
+struct ip_mreq_compat {
+    struct in_addr imr_multiaddr;
+    struct in_addr imr_interface;
+};
+#endif
+
+#define DEFAULT_GATEWAY_HOST   "gateway"
 #define GATEWAY_TELEMETRY_PORT "5000"
 #define GATEWAY_DISCOVERY_PORT "5002"
 #define MULTICAST_GROUP        "239.0.0.1"
@@ -29,12 +38,13 @@
 #define DISCOVERY_PROBE_JITTER_USEC 2000000
 #define HEARTBEAT_INTERVAL_SECS 10.0
 #define HEARTBEAT_JITTER_SECS   2.0
-#define NUM_METRICS            ENVIRONMENT_METRIC_COUNT
+#define GATEWAY_DNS_TTL_SECS    15.0
+#define NUM_METRICS             ENVIRONMENT_METRIC_COUNT
 #define THRESHOLD_SCAN_INTERVAL_SECS 1.0
 #define THRESHOLD_EVENT_COOLDOWN_SECS 3.0
 #define TEMPERATURE_THRESHOLD_C 32.0
-#define PM25_THRESHOLD_UGM3 35.0
-#define AQI_THRESHOLD 100.0
+#define PM25_THRESHOLD_UGM3     35.0
+#define AQI_THRESHOLD           100.0
 
 #define DEVICE_COUNT_MAX 100
 
@@ -46,11 +56,21 @@ volatile sig_atomic_t keep_running = 1;
 
 int global_sockfd = -1;
 
-struct addrinfo *global_gateway_telemetry_res = NULL;
-struct addrinfo *global_gateway_discovery_res = NULL;
-pthread_t        listener_tid;
-double           heartbeat_interval_secs = HEARTBEAT_INTERVAL_SECS;
-double           heartbeat_jitter_secs   = HEARTBEAT_JITTER_SECS;
+typedef struct {
+    struct sockaddr_storage addr;
+    socklen_t addrlen;
+    double expires_at;
+    int valid;
+} CachedEndpoint;
+
+static CachedEndpoint g_telemetry_endpoint = { .valid = 0 };
+static CachedEndpoint g_discovery_endpoint = { .valid = 0 };
+static pthread_mutex_t dns_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+pthread_t listener_tid;
+int       listener_started = 0;
+double    heartbeat_interval_secs = HEARTBEAT_INTERVAL_SECS;
+double    heartbeat_jitter_secs   = HEARTBEAT_JITTER_SECS;
 
 /* Frota de dispositivos — tamanho máximo estático, contagem real em device_count */
 int         device_count = 12;
@@ -60,10 +80,10 @@ const char *global_device_sectors [DEVICE_COUNT_MAX];
 Smartcity__DeviceStatus global_device_statuses[DEVICE_COUNT_MAX];
 pthread_mutex_t statuses_mutex = PTHREAD_MUTEX_INITIALIZER;
 
-
 double global_last_threshold_send[DEVICE_COUNT_MAX];  /* single-threaded: main apenas */
 
-atomic_uint global_seq_counter;   /* inicializado em main() via atomic_init() */
+atomic_uint global_seq_counter;
+atomic_uint global_rng_counter;
 
 static const char *SENSOR_SECTORS[]      = { "Pici", "Benfica", "Porangabussu" };
 static const char *SENSOR_SECTOR_SLUGS[] = { "pici", "benfica", "porangabussu" };
@@ -78,10 +98,10 @@ static const char *METRIC_UNITS[] = {
     "m/s", "deg", "hPa", "mm/h", "dB", "km", "index"
 };
 
-char g_self_hostname[256];   /* inicializado em main() antes de pthread_create() */
+char g_self_hostname[256];
 
 // ====================================================================
-// TRATAMENTO DE SINAIS
+// TRATAMENTO DE SINAIS E UTILITÁRIOS THREAD-SAFE
 // ====================================================================
 
 void handle_shutdown_signal(int sig) {
@@ -97,9 +117,12 @@ void multicast_socket_cleanup(void *arg) {
     }
 }
 
-// ====================================================================
-// CÁLCULO DE QUALIDADE DO AR (EPA PM2.5)
-// ====================================================================
+static void sleep_microseconds(uint32_t usec) {
+    struct timespec req;
+    req.tv_sec  = (time_t)(usec / 1000000U);
+    req.tv_nsec = (long)(usec % 1000000U) * 1000L;
+    nanosleep(&req, NULL);
+}
 
 static double monotonic_seconds(void) {
     struct timespec ts;
@@ -107,15 +130,23 @@ static double monotonic_seconds(void) {
     return (double)ts.tv_sec + ((double)ts.tv_nsec / 1000000000.0);
 }
 
-// ====================================================================
-// UTILITÁRIOS
-// ====================================================================
-
-static Smartcity__DeviceStatus random_device_status(void) {
-    int roll = rand() % 100;
-    if (roll < 78) return SMARTCITY__DEVICE_STATUS__STATUS_ON;
-    if (roll < 90) return SMARTCITY__DEVICE_STATUS__STATUS_OFF;
-    return SMARTCITY__DEVICE_STATUS__STATUS_ERROR;
+static uint32_t thread_safe_jitter_u32(uint32_t bound_inclusive) {
+    if (bound_inclusive == 0) {
+        return 0;
+    }
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    unsigned int step = atomic_fetch_add_explicit(&global_rng_counter, 1, memory_order_relaxed);
+    uint64_t x = ((uint64_t)ts.tv_nsec)
+               ^ ((uint64_t)ts.tv_sec << 21)
+               ^ ((uint64_t)getpid() << 11)
+               ^ ((uint64_t)step * 0x9E3779B97F4A7C15ULL);
+    x ^= x >> 30;
+    x *= 0xBF58476D1CE4E5B9ULL;
+    x ^= x >> 27;
+    x *= 0x94D049BB133111EBULL;
+    x ^= x >> 31;
+    return (uint32_t)(x % ((uint64_t)bound_inclusive + 1ULL));
 }
 
 static const char *status_to_text(Smartcity__DeviceStatus s) {
@@ -127,14 +158,17 @@ static const char *status_to_text(Smartcity__DeviceStatus s) {
     }
 }
 
-static useconds_t retry_delay_usec(int attempt) {
-    long delay = UDP_RETRY_BASE_USEC;
+static uint32_t retry_delay_usec(int attempt) {
+    uint32_t delay = UDP_RETRY_BASE_USEC;
     for (int i = 0; i < attempt; i++) {
         delay *= 2;
-        if (delay >= UDP_RETRY_MAX_USEC) { delay = UDP_RETRY_MAX_USEC; break; }
+        if (delay >= UDP_RETRY_MAX_USEC) {
+            delay = UDP_RETRY_MAX_USEC;
+            break;
+        }
     }
-    delay += rand() % UDP_RETRY_BASE_USEC;
-    return (useconds_t)delay;
+    delay += thread_safe_jitter_u32(UDP_RETRY_BASE_USEC);
+    return delay;
 }
 
 static double read_env_double(const char *name, double fallback, double min_value) {
@@ -156,10 +190,11 @@ static double read_env_double(const char *name, double fallback, double min_valu
 }
 
 static double heartbeat_delay_secs(void) {
-    double jitter = heartbeat_jitter_secs <= 0.0
-                  ? 0.0
-                  : (((double)rand() / (double)RAND_MAX) * heartbeat_jitter_secs);
-    return heartbeat_interval_secs + jitter;
+    if (heartbeat_jitter_secs <= 0.0) {
+        return heartbeat_interval_secs;
+    }
+    uint32_t jitter_ms = thread_safe_jitter_u32((uint32_t)(heartbeat_jitter_secs * 1000.0));
+    return heartbeat_interval_secs + ((double)jitter_ms / 1000.0);
 }
 
 static void init_metric_descriptors(Smartcity__Metric metrics[NUM_METRICS],
@@ -207,38 +242,97 @@ static const char *environment_threshold_reason(Smartcity__Metric metrics[NUM_ME
     return reason[0] != '\0' ? reason : NULL;
 }
 
-static int resolve_gateway_with_retry(const char *port,
-                                      const struct addrinfo *hints,
-                                      struct addrinfo **result,
-                                      const char *channel) {
+static int resolve_cached_endpoint(CachedEndpoint *cache,
+                                   const char *port,
+                                   const char *channel,
+                                   int force_refresh,
+                                   struct sockaddr_storage *out_addr,
+                                   socklen_t *out_len) {
+    double now = monotonic_seconds();
+
+    pthread_mutex_lock(&dns_mutex);
+    if (cache->valid && !force_refresh && now < cache->expires_at) {
+        *out_addr = cache->addr;
+        *out_len  = cache->addrlen;
+        pthread_mutex_unlock(&dns_mutex);
+        return 0;
+    }
+    pthread_mutex_unlock(&dns_mutex);
+
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family   = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+
+    struct addrinfo *res = NULL;
     int rc = EAI_FAIL;
     for (int attempt = 0; attempt < UDP_MAX_RETRIES; attempt++) {
-        rc = getaddrinfo(gateway_host, port, hints, result);
-        if (rc == 0) return 0;
+        rc = getaddrinfo(gateway_host, port, &hints, &res);
+        if (rc == 0 && res != NULL) {
+            break;
+        }
         fprintf(stderr, "[Sensor C:Retry] DNS %s falhou (tentativa %d/%d): %s\n",
                 channel, attempt + 1, UDP_MAX_RETRIES, gai_strerror(rc));
-        if (attempt < UDP_MAX_RETRIES - 1)
-            usleep(retry_delay_usec(attempt));
+        if (attempt < UDP_MAX_RETRIES - 1 && keep_running) {
+            sleep_microseconds(retry_delay_usec(attempt));
+        }
     }
-    return rc;
+
+    pthread_mutex_lock(&dns_mutex);
+    if (rc == 0 && res != NULL && res->ai_addrlen <= sizeof(cache->addr)) {
+        memset(&cache->addr, 0, sizeof(cache->addr));
+        memcpy(&cache->addr, res->ai_addr, res->ai_addrlen);
+        cache->addrlen    = res->ai_addrlen;
+        cache->expires_at = monotonic_seconds() + GATEWAY_DNS_TTL_SECS;
+        cache->valid      = 1;
+        *out_addr         = cache->addr;
+        *out_len          = cache->addrlen;
+        pthread_mutex_unlock(&dns_mutex);
+        freeaddrinfo(res);
+        return 0;
+    }
+
+    if (res != NULL) {
+        freeaddrinfo(res);
+    }
+
+    if (cache->valid) {
+        *out_addr = cache->addr;
+        *out_len  = cache->addrlen;
+        pthread_mutex_unlock(&dns_mutex);
+        return 0;
+    }
+    pthread_mutex_unlock(&dns_mutex);
+    return -1;
 }
 
 static int send_udp_with_retry(int sockfd,
                                const uint8_t *buffer,
                                size_t len,
-                               struct addrinfo *target,
-                               const char *channel) {
-    if (target == NULL || sockfd < 0) return -1;
+                               CachedEndpoint *endpoint,
+                               const char *port,
+                               const char *channel,
+                               int max_attempts) {
+    if (sockfd < 0) return -1;
 
-    for (int attempt = 0; attempt < UDP_MAX_RETRIES; attempt++) {
-        ssize_t sent = sendto(sockfd, buffer, len, 0,
-                              target->ai_addr, target->ai_addrlen);
-        if (sent == (ssize_t)len) return 0;
-
-        fprintf(stderr, "[Sensor C:Retry] UDP %s falhou (tentativa %d/%d): %s\n",
-                channel, attempt + 1, UDP_MAX_RETRIES, strerror(errno));
-        if (attempt < UDP_MAX_RETRIES - 1)
-            usleep(retry_delay_usec(attempt));
+    int force_refresh = 0;
+    for (int attempt = 0; attempt < max_attempts; attempt++) {
+        struct sockaddr_storage target_addr;
+        socklen_t target_len = 0;
+        if (resolve_cached_endpoint(endpoint, port, channel, force_refresh,
+                                    &target_addr, &target_len) == 0) {
+            ssize_t sent = sendto(sockfd, buffer, len, 0,
+                                  (const struct sockaddr *)&target_addr, target_len);
+            if (sent == (ssize_t)len) {
+                return 0;
+            }
+            fprintf(stderr, "[Sensor C:Retry] UDP %s falhou (tentativa %d/%d): %s\n",
+                    channel, attempt + 1, max_attempts, strerror(errno));
+            force_refresh = 1;
+        }
+        if (attempt < max_attempts - 1 && keep_running) {
+            sleep_microseconds(retry_delay_usec(attempt));
+        }
     }
     return -1;
 }
@@ -254,11 +348,11 @@ static int send_environment_payload(int device_idx,
     unsigned int seq = atomic_fetch_add_explicit(&global_seq_counter, 1,
                                                  memory_order_relaxed);
     snprintf(msg_id_buffer, sizeof(msg_id_buffer),
-             "%s-%ld-%u", global_device_ids[device_idx], now, seq);
+             "%s-%ld-%u", global_device_ids[device_idx], (long)now, seq);
 
-    payload.message_id     = msg_id_buffer;
-    payload.timestamp      = now;
-    payload.device_id      = global_device_ids[device_idx];
+    payload.message_id = msg_id_buffer;
+    payload.timestamp  = now;
+    payload.device_id  = global_device_ids[device_idx];
 
     pthread_mutex_lock(&statuses_mutex);
     payload.current_status = global_device_statuses[device_idx];
@@ -279,8 +373,10 @@ static int send_environment_payload(int device_idx,
     if (buf) {
         smartcity__data_payload__pack(&payload, buf);
         sent_ok = (send_udp_with_retry(global_sockfd, buf, len,
-                                       global_gateway_telemetry_res,
-                                       "Telemetria") == 0);
+                                       &g_telemetry_endpoint,
+                                       GATEWAY_TELEMETRY_PORT,
+                                       "Telemetria",
+                                       UDP_MAX_RETRIES) == 0);
         free(buf);
     } else {
         fprintf(stderr, "[Sensor C:Erro] Falha de alocação para telemetria.\n");
@@ -315,7 +411,6 @@ static int send_environment_payload(int device_idx,
 static void poll_threshold_events(void) {
     double now_mono = monotonic_seconds();
 
-    /* global_last_threshold_send: acesso sem mutex — single-threaded (main apenas). */
     for (int device_idx = 0; device_idx < device_count; device_idx++) {
         pthread_mutex_lock(&statuses_mutex);
         int is_on = (global_device_statuses[device_idx] == SMARTCITY__DEVICE_STATUS__STATUS_ON);
@@ -342,7 +437,7 @@ static void poll_threshold_events(void) {
 }
 
 static void sleep_with_threshold_scans(unsigned int base_secs) {
-    double duration = (double)base_secs + ((double)(rand() % (TELEMETRY_JITTER_USEC + 1)) / 1000000.0);
+    double duration = (double)base_secs + ((double)thread_safe_jitter_u32(TELEMETRY_JITTER_USEC) / 1000000.0);
     double end_at = monotonic_seconds() + duration;
     double next_scan_at = 0.0;
 
@@ -357,38 +452,24 @@ static void sleep_with_threshold_scans(unsigned int base_secs) {
         }
 
         double remaining = end_at - now;
-        useconds_t sleep_us = (useconds_t)((remaining < 0.1 ? remaining : 0.1) * 1000000.0);
+        uint32_t sleep_us = (uint32_t)((remaining < 0.1 ? remaining : 0.1) * 1000000.0);
         if (sleep_us > 0)
-            usleep(sleep_us);
+            sleep_microseconds(sleep_us);
     }
 }
 
-static useconds_t discovery_probe_jitter_usec(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-
-    uint64_t mixed = (uint64_t)ts.tv_nsec
-                   ^ ((uint64_t)ts.tv_sec << 21)
-                   ^ ((uint64_t)getpid() << 11)
-                   ^ (uint64_t)(uintptr_t)pthread_self();
-    return (useconds_t)(mixed % (DISCOVERY_PROBE_JITTER_USEC + 1));
-}
-
 static void wait_discovery_probe_jitter(void) {
-    useconds_t delay = discovery_probe_jitter_usec();
+    uint32_t delay = thread_safe_jitter_u32(DISCOVERY_PROBE_JITTER_USEC);
     printf("[Sensor C:Thread] Jitter de redescoberta: %.0f ms.\n",
            (double)delay / 1000.0);
-    usleep(delay);
+    sleep_microseconds(delay);
 }
 
 // ====================================================================
 // PROTOCOLO: DESCOBERTA
 // ====================================================================
 
-void send_discovery_announcement(void) {
-    if (global_gateway_discovery_res == NULL) return;
-
-    /* Socket efêmero exclusivo desta chamada — não toca global_sockfd */
+static void send_discovery_announcement_ex(int max_attempts) {
     int disc_sock = socket(AF_INET, SOCK_DGRAM, 0);
     if (disc_sock < 0) {
         perror("[Sensor C:Descoberta] Falha ao criar socket efêmero de descoberta");
@@ -398,18 +479,19 @@ void send_discovery_announcement(void) {
     for (int i = 0; i < device_count; i++) {
         char disc_msg_id[80];
         time_t disc_now = time(NULL);
+        unsigned int seq = atomic_fetch_add_explicit(&global_seq_counter, 1, memory_order_relaxed);
         snprintf(disc_msg_id, sizeof(disc_msg_id),
-                 "DISC-%s-%ld", global_device_ids[i], (long)disc_now);
+                 "DISC-%s-%ld-%u", global_device_ids[i], (long)disc_now, seq);
 
         Smartcity__DiscoveryResponse disc = SMARTCITY__DISCOVERY_RESPONSE__INIT;
-        disc.message_id      = disc_msg_id;
-        disc.timestamp       = (int64_t)disc_now;
-        disc.device_id       = global_device_ids[i];
-        disc.type            = SMARTCITY__DEVICE_TYPE__DEVICE_TYPE_WEATHER_STATION;
-        disc.ip_address      = g_self_hostname;    /* [Fix 3] global, não static local */
+        disc.message_id = disc_msg_id;
+        disc.timestamp  = (int64_t)disc_now;
+        disc.device_id  = global_device_ids[i];
+        disc.type       = SMARTCITY__DEVICE_TYPE__DEVICE_TYPE_WEATHER_STATION;
+        disc.ip_address = g_self_hostname;
 
         pthread_mutex_lock(&statuses_mutex);
-        disc.initial_status  = global_device_statuses[i];
+        disc.initial_status = global_device_statuses[i];
         Smartcity__DeviceStatus status = global_device_statuses[i];
         pthread_mutex_unlock(&statuses_mutex);
 
@@ -427,7 +509,8 @@ void send_discovery_announcement(void) {
         smartcity__discovery_response__pack(&disc, buffer);
 
         if (send_udp_with_retry(disc_sock, buffer, packed_size,
-                                global_gateway_discovery_res, "Descoberta") == 0) {
+                                &g_discovery_endpoint, GATEWAY_DISCOVERY_PORT,
+                                "Descoberta", max_attempts) == 0) {
             printf("[Sensor C:Descoberta] Dispositivo=%s | Setor=%s | Status=%s"
                    " | Handshake emitido via porta %s.\n",
                    global_device_ids[i], global_device_sectors[i],
@@ -442,8 +525,12 @@ void send_discovery_announcement(void) {
     close(disc_sock);
 }
 
+void send_discovery_announcement(void) {
+    send_discovery_announcement_ex(UDP_MAX_RETRIES);
+}
+
 // ====================================================================
-// GOROUTINE: LISTENER MULTICAST (thread POSIX)
+// THREAD POSIX: LISTENER MULTICAST
 // ====================================================================
 
 void *multicast_listener_thread(void *arg) {
@@ -478,7 +565,10 @@ void *multicast_listener_thread(void *arg) {
         pthread_exit(NULL);
     }
 
-    struct ip_mreq mreq;
+    struct {
+        struct in_addr imr_multiaddr;
+        struct in_addr imr_interface;
+    } mreq;
     mreq.imr_multiaddr.s_addr = inet_addr(MULTICAST_GROUP);
     mreq.imr_interface.s_addr = htonl(INADDR_ANY);
     setsockopt(mc_sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
@@ -490,10 +580,11 @@ void *multicast_listener_thread(void *arg) {
     socklen_t sender_len = sizeof(sender_addr);
 
     while (keep_running) {
+        sender_len = sizeof(sender_addr);
         ssize_t n = recvfrom(mc_sock, buffer, sizeof(buffer) - 1, 0,
                              (struct sockaddr *)&sender_addr, &sender_len);
         if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK)
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
                 continue;
             if (keep_running)
                 perror("[Sensor C:Thread] Erro no recvfrom Multicast");
@@ -504,7 +595,9 @@ void *multicast_listener_thread(void *arg) {
             if (strcmp(buffer, "SMARTCITY_DISCOVERY_PROBE") == 0) {
                 printf("[Sensor C:Thread] Probe interceptado — re-sincronizando topologia com jitter.\n");
                 wait_discovery_probe_jitter();
-                send_discovery_announcement();
+                if (keep_running) {
+                    send_discovery_announcement();
+                }
             }
         }
     }
@@ -521,6 +614,7 @@ int main(void) {
     srand((unsigned int)(time(NULL) ^ getpid()));
 
     atomic_init(&global_seq_counter, 0);
+    atomic_init(&global_rng_counter, 1);
 
     if (gethostname(g_self_hostname, sizeof(g_self_hostname)) != 0) {
         strncpy(g_self_hostname, "sensor_clima", sizeof(g_self_hostname) - 1);
@@ -580,41 +674,32 @@ int main(void) {
     sigaction(SIGTERM, &sa, NULL);
     sigaction(SIGINT,  &sa, NULL);
 
-    struct addrinfo hints;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family   = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-
-    if (resolve_gateway_with_retry(GATEWAY_TELEMETRY_PORT,
-                                   &hints, &global_gateway_telemetry_res,
-                                   "Telemetria") != 0) {
-        fprintf(stderr, "[Sensor C:Erro] Falha ao resolver DNS de Telemetria.\n");
+    struct sockaddr_storage initial_addr;
+    socklen_t initial_len = 0;
+    if (resolve_cached_endpoint(&g_telemetry_endpoint, GATEWAY_TELEMETRY_PORT,
+                                "Telemetria", 1, &initial_addr, &initial_len) != 0) {
+        fprintf(stderr, "[Sensor C:Erro] Falha inicial ao resolver DNS de Telemetria.\n");
         exit(EXIT_FAILURE);
     }
-    if (resolve_gateway_with_retry(GATEWAY_DISCOVERY_PORT,
-                                   &hints, &global_gateway_discovery_res,
-                                   "Descoberta") != 0) {
-        fprintf(stderr, "[Sensor C:Erro] Falha ao resolver DNS de Descoberta.\n");
-        freeaddrinfo(global_gateway_telemetry_res);
+    if (resolve_cached_endpoint(&g_discovery_endpoint, GATEWAY_DISCOVERY_PORT,
+                                "Descoberta", 1, &initial_addr, &initial_len) != 0) {
+        fprintf(stderr, "[Sensor C:Erro] Falha inicial ao resolver DNS de Descoberta.\n");
         exit(EXIT_FAILURE);
     }
 
-    global_sockfd = socket(global_gateway_telemetry_res->ai_family,
-                           global_gateway_telemetry_res->ai_socktype,
-                           global_gateway_telemetry_res->ai_protocol);
+    global_sockfd = socket(AF_INET, SOCK_DGRAM, 0);
     if (global_sockfd < 0) {
         perror("[Sensor C:Erro] Falha na criação do socket de telemetria");
-        freeaddrinfo(global_gateway_telemetry_res);
-        freeaddrinfo(global_gateway_discovery_res);
         exit(EXIT_FAILURE);
     }
 
-    /* Handshake topológico inicial — g_self_hostname já está inicializado */
     send_discovery_announcement();
 
-    /* Thread de escuta Multicast — g_self_hostname é read-only a partir daqui */
-    if (pthread_create(&listener_tid, NULL, multicast_listener_thread, NULL) != 0)
+    if (pthread_create(&listener_tid, NULL, multicast_listener_thread, NULL) == 0) {
+        listener_started = 1;
+    } else {
         perror("[Sensor C:Aviso] Falha ao criar thread Multicast");
+    }
 
     double next_heartbeat_at = monotonic_seconds() + heartbeat_delay_secs();
 
@@ -626,9 +711,8 @@ int main(void) {
             next_heartbeat_at = now_mono + heartbeat_delay_secs();
         }
 
-        for (int device_idx = 0; device_idx < device_count; device_idx++) {
+        for (int device_idx = 0; device_idx < device_count && keep_running; device_idx++) {
             pthread_mutex_lock(&statuses_mutex);
-            global_device_statuses[device_idx] = random_device_status();
             Smartcity__DeviceStatus current_status = global_device_statuses[device_idx];
             pthread_mutex_unlock(&statuses_mutex);
 
@@ -644,7 +728,6 @@ int main(void) {
                 threshold_reason = environment_threshold_reason(
                     metrics, reason, sizeof(reason));
                 if (threshold_reason != NULL) {
-                    /* global_last_threshold_send: single-threaded — sem mutex */
                     global_last_threshold_send[device_idx] = monotonic_seconds();
                 }
             }
@@ -656,23 +739,22 @@ int main(void) {
     }
 
     // ====================================================================
-    // TEARDOWN
+    // TEARDOWN GRACIOSO
     // ====================================================================
     printf("\n[Sensor C] Sinal POSIX interceptado. Iniciando Teardown...\n");
 
-    pthread_cancel(listener_tid);
-    pthread_join(listener_tid, NULL);
+    if (listener_started) {
+        pthread_cancel(listener_tid);
+        pthread_join(listener_tid, NULL);
+    }
 
-    if (global_gateway_telemetry_res) {
-        freeaddrinfo(global_gateway_telemetry_res);
-        global_gateway_telemetry_res = NULL;
-        printf("[Sensor C:Teardown] DNS Telemetria liberado.\n");
+    pthread_mutex_lock(&statuses_mutex);
+    for (int i = 0; i < device_count; i++) {
+        global_device_statuses[i] = SMARTCITY__DEVICE_STATUS__STATUS_OFF;
     }
-    if (global_gateway_discovery_res) {
-        freeaddrinfo(global_gateway_discovery_res);
-        global_gateway_discovery_res = NULL;
-        printf("[Sensor C:Teardown] DNS Descoberta liberado.\n");
-    }
+    pthread_mutex_unlock(&statuses_mutex);
+    send_discovery_announcement_ex(1);
+
     if (global_sockfd >= 0) {
         close(global_sockfd);
         global_sockfd = -1;

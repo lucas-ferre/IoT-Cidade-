@@ -1,6 +1,7 @@
 # Smart City — Distributed Urban Monitoring
 
-[![CI](https://github.com/lucas-ferre/projeto_socket/actions/workflows/ci.yml/badge.svg)](https://github.com/lucas-ferre/projeto_socket/actions/workflows/ci.yml)
+[![CI](https://github.com/lucas-ferre/IoT-Cidade-/actions/workflows/ci.yml/badge.svg)](https://github.com/lucas-ferre/IoT-Cidade-/actions/workflows/ci.yml)
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/lucas-ferre/IoT-Cidade-)
 
 Laboratório distribuído de **telemetria, descoberta, controle remoto e análise de
 dados urbanos**. Sensores em **C, Lua, Java, Python, Go, Rust e TypeScript**
@@ -109,13 +110,30 @@ Pré-requisitos: Docker Engine com Compose v2 ou uma configuração compatível 
 Podman. Os runtimes dos sensores são preparados pelas imagens.
 
 ```bash
-git clone https://github.com/lucas-ferre/projeto_socket.git
-cd projeto_socket/projeto-sockets
+git clone https://github.com/lucas-ferre/IoT-Cidade-.git
+cd IoT-Cidade-/projeto-sockets
 docker compose config --quiet
-docker compose up --build --detach --wait
+docker compose up --build --detach --wait --wait-timeout 240
 ```
 
-Abra [o dashboard local](http://127.0.0.1:8501). Para verificar o caminho completo
+Abra [o dashboard local](http://127.0.0.1:8501).
+
+### GitHub Codespaces
+
+O repositório inclui [`.devcontainer/devcontainer.json`](.devcontainer/devcontainer.json) com Docker-in-Docker, limite seguro de paralelismo de build (`COMPOSE_PARALLEL_LIMIT=3`), encaminhamento automático da porta `8501` e ajuste automático de CORS/XSRF no Streamlit atrás do proxy `*.app.github.dev`. No terminal do Codespace:
+
+```bash
+cd projeto-sockets
+docker compose up --build --detach --wait --wait-timeout 240
+```
+
+Para explorar apenas a **Maquete 2.5D** em segundos sem aguardar o build dos containers, o Codespace já pré-instala os bindings Python:
+
+```bash
+streamlit run projeto-sockets/client/app.py --server.port=8501 --server.address=0.0.0.0 --server.headless=true
+```
+
+Para verificar o caminho completo
 das sete famílias até o banco, incluindo um comando ao sensor Rust:
 
 ```bash
@@ -171,13 +189,14 @@ intactos após os 12 cenários. Veja o [simulador](projeto-sockets/sensor_intrud
 
 ## Dashboard
 
-1. **Fontes de dados:** inventário e presença dos dispositivos.
-2. **Painel de atuação:** estado e frequência por dispositivo controlável.
-3. **Consultas analíticas:** seleção das 62 métricas e operações por intervalo.
-4. **Inspeção individual:** métricas de cada família, série temporal e eventos.
+1. **Mapa 2.5D (Nova Fortaleza):** gêmeo digital costeiro inspirado na geografia de Fortaleza (orla norte, espigões, Ponte dos Navegantes, Açude Santo Anastácio, Lagoa de Porangabussu, Riacho Pajeú, malha viária e edifícios extrudados em 2.5D via Deck.gl/Pydeck sem chave externa), com clique direto nos sensores, projeção analítica nas colunas 3D e inspeção/atuação lateral (opera tanto sincronizado ao vivo quanto em modo maquete offline).
+2. **Fontes de dados:** inventário tabular e presença dos dispositivos.
+3. **Painel de atuação:** estado e frequência por dispositivo controlável.
+4. **Consultas analíticas:** seleção das 62 métricas e operações por intervalo.
+5. **Inspeção individual:** métricas de cada família, série temporal e eventos.
 
-O [catálogo compartilhado](projeto-sockets/client/metric_catalog.py) mantém
-rótulos, unidades e opções de consulta consistentes, inclusive para água e lixeiras.
+A [cartografia 2.5D](projeto-sockets/client/city_map.py) e o [catálogo compartilhado](projeto-sockets/client/metric_catalog.py) mantêm
+coordenadas determinísticas, rótulos, unidades e opções de consulta consistentes para todas as sete famílias.
 
 ## Validação
 
@@ -234,9 +253,11 @@ detector de condições de corrida.
 
 ```text
 .
+├── .devcontainer/devcontainer.json
 ├── .github/workflows/ci.yml
 ├── docs/
 ├── CONTRIBUTING.md
+├── LICENSE
 ├── SECURITY.md
 ├── SETUP.md
 └── projeto-sockets/
@@ -264,11 +285,6 @@ verificações não fornecem identidade criptográfica: UDP/TCP não possuem TLS
 mTLS nem assinatura das mensagens. O isolamento do gateway no Compose e os testes
 do invasor cobrem o cenário descrito em [SECURITY.md](SECURITY.md).
 
-## Decisões mantidas em aberto
+## Licença
 
-- **Ponto 1 — estratégia definitiva de build:** manter Dockerfiles por serviço,
-  consolidar o fallback ou adotar outra organização.
-- **Ponto 9 — licença:** escolher a licença compatível com o objetivo do portfólio.
-
-Até a escolha do ponto 9, a ausência de um arquivo `LICENSE` significa que não há
-uma permissão aberta de reutilização concedida pelo repositório.
+Distribuído sob a licença **MIT**. Consulte [LICENSE](LICENSE) para os termos completos.

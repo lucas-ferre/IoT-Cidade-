@@ -357,6 +357,28 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rollup_5m", result.result_metadata)
         self.assertIn("Janela agregada", result.result_metadata)
 
+    async def test_future_skewed_payload_does_not_block_subsequent_current_telemetry(self):
+        now = int(time.time())
+        await gateway.persist_telemetry_batch([self.envelope("SKEWED", now + 200, 15.0)])
+        await gateway.persist_telemetry_batch([self.envelope("CURRENT", now, 25.0)])
+        self.assertEqual(await self.rows("SELECT COUNT(*) FROM metrics"), [(2,)])
+        state = await self.rows("SELECT last_timestamp FROM telemetry_state WHERE device_id = 'camera_01'")
+        self.assertLessEqual(state[0][0], now + 2)
+
+    async def test_configurable_reorder_window_accepts_bounded_out_of_order_udp_without_regressing_state(self):
+        now = int(time.time())
+        with patch.object(gateway, "TELEMETRY_REORDER_WINDOW_SECS", 5):
+            await gateway.persist_telemetry_batch([self.envelope("NEWER", now, 20.0)])
+            await gateway.persist_telemetry_batch([
+                self.envelope("SLIGHTLY_LATE", now - 3, 10.0),
+                self.envelope("TOO_LATE", now - 6, 5.0),
+            ])
+        self.assertEqual(await self.rows("SELECT COUNT(*) FROM metrics"), [(2,)])
+        self.assertEqual(
+            await self.rows("SELECT last_timestamp FROM telemetry_state WHERE device_id = 'camera_01'"),
+            [(now,)],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

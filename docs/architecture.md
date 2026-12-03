@@ -76,9 +76,10 @@ Veja o [catálogo de métricas](metrics.md), cuja fonte no dashboard é
    de controle dos dispositivos controláveis. Heartbeats renovam os registros.
 4. O gateway marca como `STATUS_OFF` dispositivos cujo `last_seen` exceda o
    limite configurado.
-5. Após reiniciar gateway ou hub, os próximos heartbeats recuperam a presença.
-   O probe `239.0.0.1:5005/UDP` do gateway fica na rede backend e não atravessa
-   automaticamente para a frontend; essa recuperação não depende dele.
+5. Após reiniciar gateway ou hub, tanto os heartbeats periódicos quanto o relay
+   de probes (`gateway` → `hub_sensores:5005/UDP` → multicast `239.0.0.1:5005`
+   na `smart_city_net`) recuperam a presença rapidamente, mantendo validação de
+   origem `GATEWAY_HOST` e controle de taxa no hub.
 
 IDs de dispositivo são estáveis. Reiniciar um container atualiza o registro
 existente, em vez de gerar uma nova identidade.

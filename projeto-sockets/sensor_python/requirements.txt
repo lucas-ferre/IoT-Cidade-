@@ -1,3 +1,1 @@
-# Faixa compatível suportada pelo sensor em Python 3.11.
-protobuf>=4.25.0,<7.0
-
+protobuf>=6.30.0,<7.0

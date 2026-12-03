@@ -67,7 +67,7 @@ COMMAND_REPLAY_WINDOW_SECS = (
     CONTROL_COMMAND_MAX_AGE_SECS + CONTROL_COMMAND_MAX_FUTURE_SKEW_SECS + 1.0
 )
 MAX_RECENT_COMMANDS = 4096
-MANUAL_OVERRIDE_SECS = 30.0
+MAX_CONTROL_CLIENTS = 32
 THRESHOLD_SCAN_INTERVAL_SECS = 1.0
 THRESHOLD_EVENT_COOLDOWN_SECS = 3.0
 TRAFFIC_VEHICLES_THRESHOLD = int(os.getenv("TRAFFIC_VEHICLES_THRESHOLD", "80"))
@@ -75,6 +75,7 @@ TRAFFIC_INFRACTIONS_THRESHOLD = int(os.getenv("TRAFFIC_INFRACTIONS_THRESHOLD", "
 
 shutdown_event = threading.Event()
 state_lock = threading.Lock()
+_control_semaphore = threading.BoundedSemaphore(MAX_CONTROL_CLIENTS)
 _recent_commands: dict[str, float] = {}
 
 # Fila de probes de descoberta recebidos via multicast.
@@ -99,7 +100,6 @@ def build_device_fleet(count: int) -> dict[str, dict]:
             "next_send_at": 0.0,
             "next_threshold_check_at": 0.0,
             "last_threshold_send_at": 0.0,
-            "manual_until": 0.0,
         }
     return devices
 
@@ -109,14 +109,6 @@ DEVICES = build_device_fleet(CAMERA_DEVICE_COUNT)
 
 def status_name(status: int) -> str:
     return messages_pb2.DeviceStatus.Name(status)
-
-
-def random_device_status() -> int:
-    return random.choices(
-        [messages_pb2.STATUS_ON, messages_pb2.STATUS_OFF, messages_pb2.STATUS_ERROR],
-        weights=[0.78, 0.12, 0.10],
-        k=1,
-    )[0]
 
 
 def retry_delay_secs(attempt: int) -> float:
@@ -263,9 +255,6 @@ def prepare_device_for_telemetry(device_id: str) -> tuple[str, str, int] | None:
         device = DEVICES.get(device_id)
         if not device:
             return None
-
-        if now >= device["manual_until"]:
-            device["status"] = random_device_status()
 
         device["next_send_at"] = now + telemetry_wait_secs(device["frequency_secs"])
         return device["device_id"], device["sector"], device["status"]
@@ -454,7 +443,6 @@ def apply_control_command(command) -> tuple[dict | None, str | None]:
 
         if command.update_status:
             device["status"] = command.target_status
-            device["manual_until"] = now + MANUAL_OVERRIDE_SECS
         if command.update_frequency:
             device["frequency_secs"] = command.new_frequency_secs
 
@@ -468,7 +456,11 @@ def handle_control_client(conn: socket.socket, addr) -> None:
     try:
         conn.settimeout(5.0)
 
-        header = recv_exact(conn, 4)
+        try:
+            header = recv_exact(conn, 4)
+        except ConnectionError:
+            # O healthcheck abre e fecha a conexão TCP sem enviar frame.
+            return
         frame_size = struct.unpack(">I", header)[0]
         if frame_size <= 0 or frame_size > MAX_FRAME_SIZE:
             raise ValueError(f"tamanho de frame invalido: {frame_size}")
@@ -554,8 +546,22 @@ def control_server_loop() -> None:
                     print(f"[sensor_camera] | [Sensor Python:Erro] Falha no accept TCP: {exc}")
                 continue
 
+            if not _control_semaphore.acquire(blocking=False):
+                print(
+                    f"[sensor_camera] | [Sensor Python:TCP] Limite de {MAX_CONTROL_CLIENTS} "
+                    f"clientes atingido; conexao de {addr} rejeitada."
+                )
+                conn.close()
+                continue
+
+            def _run_client(client_conn: socket.socket, client_addr) -> None:
+                try:
+                    handle_control_client(client_conn, client_addr)
+                finally:
+                    _control_semaphore.release()
+
             threading.Thread(
-                target=handle_control_client,
+                target=_run_client,
                 args=(conn, addr),
                 daemon=True,
             ).start()
@@ -698,7 +704,10 @@ def main() -> None:
     print(f"[sensor_camera] | [Sensor Python] Inicializando frota de {len(DEVICES)} cameras de trafego.")
     for device in DEVICES.values():
         print(f"[sensor_camera] | Dispositivo={device['device_id']} | Setor={device['sector']}")
-    print("[sensor_camera] | Metricas: vehicles_count, infractions")
+    print(
+        "[sensor_camera] | Metricas: vehicles_count, infractions, average_speed, "
+        "road_occupancy, accidents, pedestrians_count, detection_confidence, heavy_vehicles_count"
+    )
     print("============================================================")
 
     threading.Thread(target=control_server_loop, daemon=True).start()
@@ -717,7 +726,11 @@ def main() -> None:
 
         shutdown_event.wait(0.2)
 
-    print("[sensor_camera] | [Sensor Python] Encerramento solicitado. Finalizando processo.")
+    with state_lock:
+        for device in DEVICES.values():
+            device["status"] = messages_pb2.STATUS_OFF
+    send_discovery_response()
+    print("[sensor_camera] | [Sensor Python] Encerramento concluido com anuncio STATUS_OFF.")
 
 
 if __name__ == "__main__":

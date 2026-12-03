@@ -1,27 +1,21 @@
+FROM python:3.11-slim AS proto
+RUN python -m pip install --no-cache-dir "grpcio-tools>=1.70.0,<2.0" "protobuf>=6.30.0,<7.0"
+WORKDIR /proto
+COPY ./common/messages.proto ./messages.proto
+RUN mkdir -p /out && python -m grpc_tools.protoc -I=. --python_out=/out ./messages.proto
+
 FROM python:3.11-slim
-
-# Instala a toolchain do sistema para compilação do Protocol Buffers
-RUN apt-get update && apt-get install -y \
-    protobuf-compiler \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /app
 
-# Instala primeiro o manifesto para aproveitar o cache de dependências do build.
 COPY ./gateway/requirements.txt ./gateway/requirements.txt
 RUN python -m pip install --no-cache-dir --requirement ./gateway/requirements.txt \
-    && python -m pip check
+    && python -m pip check \
+    && useradd --system --uid 10000 --no-create-home gateway
 
-# Injeção do código do serviço e do contrato de dados centralizado
 COPY ./gateway ./gateway
-COPY ./common ./common
-
-# Compilação nativa do arquivo .proto gerando as estruturas de desserialização
-RUN protoc -I=./common --python_out=./gateway ./common/messages.proto
+COPY --from=proto /out/messages_pb2.py ./gateway/messages_pb2.py
+RUN mkdir -p /app/gateway/db && chown -R 10000:10000 /app
 
 WORKDIR /app/gateway
-
-# Cria explicitamente o diretório onde o banco residirá
-RUN mkdir -p /app/gateway/db
-
+USER gateway
 CMD ["python", "main.py"]

@@ -140,9 +140,16 @@ class CameraControlTests(unittest.TestCase):
 
     def test_manual_status_survives_scheduled_telemetry(self):
         sensor.apply_control_command(self.command())
-        with patch.object(sensor, "random_device_status", return_value=sensor.messages_pb2.STATUS_ON):
+        with patch.object(sensor.time, "monotonic", return_value=time.monotonic() + 3600.0):
             snapshot = sensor.prepare_device_for_telemetry("camera_pici_01")
         self.assertEqual(snapshot[2], sensor.messages_pb2.STATUS_OFF)
+
+    def test_empty_healthcheck_connection_closes_cleanly_without_response(self):
+        client, server = socket.socketpair()
+        client.close()
+        with patch.object(sensor, "send_discovery_response") as discovery:
+            sensor.handle_control_client(server, ("local", 0))
+            self.assertEqual(discovery.call_count, 0)
 
     def test_nonfinite_heartbeat_config_uses_finite_default(self):
         for raw in ("nan", "inf", "-inf"):

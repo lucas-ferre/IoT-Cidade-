@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import datetime
 import math
 from collections.abc import Iterable
 from typing import Protocol
 
 import pandas as pd
+
+
+def format_utc_timestamp(timestamp: int) -> str:
+    """Formata um Unix timestamp em horário UTC explícito e estável."""
+    return datetime.datetime.fromtimestamp(
+        int(timestamp), tz=datetime.timezone.utc
+    ).strftime("%H:%M:%S UTC")
 
 
 class HistoryPoint(Protocol):
@@ -31,6 +39,20 @@ def build_history_chart(points: Iterable[HistoryPoint]) -> pd.DataFrame:
     return frame.pivot_table(
         index="Horário UTC", columns="device_id", values="value", aggfunc="mean"
     )
+
+
+def aggregate_device_metric_snapshot(points: Iterable[HistoryPoint]) -> dict[str, float]:
+    """Retorna a última leitura válida observada por dispositivo para projeção no mapa 2.5D."""
+    latest_by_device: dict[str, tuple[int, float]] = {}
+    for point in points:
+        value = float(point.value)
+        if not math.isfinite(value):
+            continue
+        ts = int(point.timestamp)
+        previous = latest_by_device.get(point.device_id)
+        if previous is None or ts >= previous[0]:
+            latest_by_device[point.device_id] = (ts, value)
+    return {dev_id: val for dev_id, (_, val) in latest_by_device.items()}
 
 
 def get_metric_reference_range(metric_key: str) -> dict:

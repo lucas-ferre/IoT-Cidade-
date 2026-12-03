@@ -11,15 +11,17 @@ from pathlib import Path
 
 import pandas as pd
 
-
 CLIENT_DIR = Path(__file__).resolve().parents[1] / "client"
 sys.path.insert(0, str(CLIENT_DIR))
 
-from dashboard_helpers import (  # noqa: E402
+from dashboard_helpers import (
+    aggregate_device_metric_snapshot,
     assess_analytics_value,
     build_history_chart,
     build_history_frame,
+    format_utc_timestamp,
 )
+from entrypoint import build_streamlit_args
 
 
 @dataclass
@@ -88,6 +90,41 @@ class AnalyticsAssessmentTests(unittest.TestCase):
 
     def test_unknown_metric_has_no_invented_range(self) -> None:
         self.assertIsNone(assess_analytics_value("available_spaces", 20.0, is_average=True))
+
+    def test_format_utc_timestamp_is_explicitly_utc(self) -> None:
+        ts = int(datetime.datetime(2026, 11, 30, 22, 15, 9, tzinfo=datetime.timezone.utc).timestamp())
+        self.assertEqual(format_utc_timestamp(ts), "22:15:09 UTC")
+
+    def test_aggregate_device_metric_snapshot_picks_latest_finite_value_per_device(self) -> None:
+        snapshot = aggregate_device_metric_snapshot([
+            Point(100, 25.0, "dev-1"),
+            Point(105, 28.5, "dev-1"),
+            Point(102, 26.0, "dev-1"),
+            Point(110, math.nan, "dev-1"),
+            Point(99, 42.0, "dev-2"),
+        ])
+        self.assertEqual(snapshot, {"dev-1": 28.5, "dev-2": 42.0})
+
+
+class EntrypointConfigTests(unittest.TestCase):
+    def test_local_default_keeps_cors_and_xsrf_enabled(self) -> None:
+        args = build_streamlit_args({})
+        self.assertNotIn("--server.enableCORS=false", args)
+        self.assertNotIn("--server.enableXsrfProtection=false", args)
+
+    def test_codespaces_disables_cors_and_xsrf_for_reverse_proxy_websocket(self) -> None:
+        args = build_streamlit_args({"CODESPACES": "true"})
+        self.assertIn("--server.enableCORS=false", args)
+        self.assertIn("--server.enableXsrfProtection=false", args)
+
+    def test_explicit_override_is_respected(self) -> None:
+        args = build_streamlit_args({
+            "CODESPACES": "true",
+            "DASHBOARD_ENABLE_CORS": "true",
+            "DASHBOARD_ENABLE_XSRF_PROTECTION": "true",
+        })
+        self.assertNotIn("--server.enableCORS=false", args)
+        self.assertNotIn("--server.enableXsrfProtection=false", args)
 
 
 if __name__ == "__main__":

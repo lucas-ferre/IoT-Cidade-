@@ -1,4 +1,3 @@
-# Faixas compatíveis suportadas pelo gateway em Python 3.11.
+# Faixas compatíveis suportadas pelo gateway em Python 3.11+.
 aiosqlite>=0.19.0,<1.0
-protobuf>=4.25.0,<7.0
-
+protobuf>=6.30.0,<7.0

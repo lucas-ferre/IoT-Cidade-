@@ -133,9 +133,10 @@ O Compose define `GATEWAY_HOST=hub_sensores` nos sensores e
 Os runtimes podem ter `gateway` como padrão quando executados isoladamente;
 preserve as substituições do Compose para manter a interceptação.
 
-O probe multicast do gateway fica na backend e não chega automaticamente à
-frontend. O próximo heartbeat de descoberta recupera sensores após reiniciar
-gateway ou hub. A topologia atual e os perfis de origem usam IPv4.
+O gateway envia probes unicast para `DISCOVERY_PROBE_TARGETS` (`hub_sensores`
+por padrão), e o `hub_sensores` retransmite o probe via multicast na
+`smart_city_net` após validar a origem. Heartbeats periódicos também renovam os
+registros de forma autônoma. A topologia atual e os perfis de origem usam IPv4.
 
 ### Hubs e autorização de origem
 

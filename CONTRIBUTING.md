@@ -59,5 +59,5 @@ validação concluída na máquina local.
 Vulnerabilidades não devem ser relatadas em issues públicas; consulte
 [SECURITY.md](SECURITY.md).
 
-A escolha de licença do projeto permanece em aberto; não atribua uma licença
-específica aos arquivos do repositório sem decisão do mantenedor.
+As contribuições enviadas a este repositório seguem a licença MIT definida em
+[LICENSE](LICENSE).

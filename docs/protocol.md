@@ -49,12 +49,13 @@ e maior variação.
 | Hub_sensores → poste | 5006 | TCP | `ConfigCommand` / `ConfigResponse` |
 | Hub_sensores → estacionamento Go | 5007 | TCP | `ConfigCommand` / `ConfigResponse` |
 | Hub_sensores → água Rust | 5008 | TCP | `ConfigCommand` / `ConfigResponse` |
-| Gateway → backend | 5005 | UDP multicast | Probe literal `SMARTCITY_DISCOVERY_PROBE` |
+| Gateway → hub_sensores → sensores | 5005 | UDP / multicast | Probe literal `SMARTCITY_DISCOVERY_PROBE` |
 
 Clima e lixeiras não expõem controle. Os hubs pertencem às redes frontend e
-backend; o gateway pertence somente à backend interna. Os probes do gateway
-não atravessam automaticamente para os sensores na frontend. Heartbeats
-periódicos renovam a descoberta e recuperam reinicializações.
+backend; o gateway pertence somente à backend interna. O gateway envia probes de
+redescoberta ao `hub_sensores:5005`, que autentica a origem `GATEWAY_HOST` e os
+retransmite via multicast (`239.0.0.1:5005`) para os sensores na `smart_city_net`,
+complementando os heartbeats periódicos.
 
 O host publica somente UDP/5000 e UDP/5002 do `hub_sensores`, TCP/5001 do
 `hub_acesso` e HTTP/8501 do dashboard. A publicação usa loopback por padrão e

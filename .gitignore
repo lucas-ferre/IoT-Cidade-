@@ -19,7 +19,11 @@ __pycache__/
 *$py.class
 .venv/
 venv/
+**/.venv/
+**/venv/
 .preview-*/
+**/.preview-*/
+**/.build-tools/
 **/target/
 **/node_modules/
 .pytest_cache/

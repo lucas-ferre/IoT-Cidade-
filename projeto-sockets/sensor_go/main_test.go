@@ -75,6 +75,15 @@ func TestFleetAppliesCommandPerDeviceAndRejectsReplay(t *testing.T) {
 	if _, err := f.applyCommand(command, now); err == nil {
 		t.Fatal("replay do mesmo command_id deveria ser recusado")
 	}
+
+	for i := 0; i < maxRecentCommands-1; i++ {
+		f.recentCommands[fmt.Sprintf("CMD-FILL-%d", i)] = now
+	}
+	overflowCmd := validTestCommand(now)
+	overflowCmd.CommandId = "CMD-OVERFLOW"
+	if _, err := f.applyCommand(overflowCmd, now); err == nil {
+		t.Fatal("cache cheio deveria recusar novo comando sem remover proteções vigentes")
+	}
 }
 
 func TestParkingMetricsRemainConsistent(t *testing.T) {

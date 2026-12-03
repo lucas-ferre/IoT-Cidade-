@@ -14,6 +14,22 @@ import time
 
 import messages_pb2 as pb
 
+DISCOVERY_PROBE_PAYLOAD = b"SMARTCITY_DISCOVERY_PROBE"
+MULTICAST_GROUP = "239.0.0.1"
+
+VALID_STATUSES = frozenset({pb.STATUS_ON, pb.STATUS_OFF, pb.STATUS_ERROR})
+VALID_COMMAND_STATUSES = frozenset({pb.STATUS_ON, pb.STATUS_OFF})
+VALID_REQUEST_TYPES = frozenset({
+    pb.REQUEST_TYPE_LIST_DEVICES,
+    pb.REQUEST_TYPE_SEND_COMMAND,
+    pb.REQUEST_TYPE_ANALYTICS_QUERY,
+})
+VALID_QUERY_OPS = frozenset({
+    pb.OP_AVERAGE,
+    pb.OP_STD_DEV,
+    pb.OP_MAX_VARIATION,
+})
+
 
 @dataclass(frozen=True)
 class Limits:
@@ -27,6 +43,8 @@ class Limits:
     burst: float = 200.0
     device_ttl: float = 120.0
     max_devices: int = 2048
+    max_metrics: int = 64
+    max_query_window: int = 2592000
 
 
 def text_error(value: str, field: str, limit: int = 128, required: bool = True) -> str | None:
@@ -54,9 +72,9 @@ def telemetry_error(message, limits: Limits) -> str | None:
     error = envelope_error(message, limits) or text_error(message.device_id, "device_id")
     if error:
         return error
-    if message.current_status not in (1, 2, 3):
+    if message.current_status not in VALID_STATUSES:
         return "invalid_status"
-    if len(message.metrics) > 64:
+    if len(message.metrics) > limits.max_metrics:
         return "too_many_metrics"
     names = set()
     for metric in message.metrics:
@@ -75,7 +93,7 @@ def discovery_error(message, limits: Limits) -> str | None:
     error = envelope_error(message, limits) or text_error(message.device_id, "device_id")
     if error:
         return error
-    if message.initial_status not in (1, 2, 3):
+    if message.initial_status not in VALID_STATUSES:
         return "invalid_status"
     return text_error(message.ip_address, "ip_address", 255, False)
 
@@ -89,7 +107,7 @@ def command_error(command, limits: Limits) -> str | None:
         return error
     if not (command.update_status or command.update_frequency):
         return "empty_command"
-    if command.update_status and command.target_status not in (1, 2):
+    if command.update_status and command.target_status not in VALID_COMMAND_STATUSES:
         return "invalid_target_status"
     if command.update_frequency and not 1 <= command.new_frequency_secs <= 60:
         return "invalid_frequency"
@@ -100,9 +118,9 @@ def request_error(request, limits: Limits) -> str | None:
     error = envelope_error(request, limits)
     if error:
         return error
-    if request.type not in (1, 2, 3):
+    if request.type not in VALID_REQUEST_TYPES:
         return "invalid_request_type"
-    if request.type == 2:
+    if request.type == pb.REQUEST_TYPE_SEND_COMMAND:
         error = text_error(request.target_device_id, "target_device_id")
         if error:
             return error
@@ -111,15 +129,17 @@ def request_error(request, limits: Limits) -> str | None:
         if request.target_device_id != request.command_payload.target_device_id:
             return "target_mismatch"
         return command_error(request.command_payload, limits)
-    if request.type == 3:
-        error = text_error(request.query_metric, "query_metric") or text_error(request.target_device_id, "target_device_id", required=False)
+    if request.type == pb.REQUEST_TYPE_ANALYTICS_QUERY:
+        error = text_error(request.query_metric, "query_metric") or text_error(
+            request.target_device_id, "target_device_id", required=False
+        )
         if error:
             return error
-        if request.query_op not in (1, 2, 3):
+        if request.query_op not in VALID_QUERY_OPS:
             return "invalid_query_op"
         if request.start_timestamp <= 0 or request.end_timestamp < request.start_timestamp:
             return "invalid_query_window"
-        if request.end_timestamp - request.start_timestamp > 2592000:
+        if request.end_timestamp - request.start_timestamp > limits.max_query_window:
             return "query_window_too_large"
     return None
 
@@ -198,7 +218,10 @@ class HostDirectory:
                 results = {address}
             except ipaddress.AddressValueError:
                 try:
-                    infos = await asyncio.wait_for(loop.getaddrinfo(host, None, family=socket.AF_INET, type=socket.SOCK_STREAM), 2.0)
+                    infos = await asyncio.wait_for(
+                        loop.getaddrinfo(host, None, family=socket.AF_INET, type=socket.SOCK_STREAM),
+                        2.0,
+                    )
                     results = {info[4][0] for info in infos}
                 except (OSError, asyncio.TimeoutError):
                     # Nunca prolonga indefinidamente uma autorização DNS antiga.
@@ -233,6 +256,12 @@ class Audit:
         count = self.counts[key]
         if count > 5 and count % 100:
             return
-        self.sink({"timestamp": int(time.time()), "hub_id": self.hub_id, "event": event,
-                   "reason": reason, "source_ip": source, "device_id": device_id[:128],
-                   "count": count})
+        self.sink({
+            "timestamp": int(time.time()),
+            "hub_id": self.hub_id,
+            "event": event,
+            "reason": reason,
+            "source_ip": source,
+            "device_id": device_id[:128],
+            "count": count,
+        })

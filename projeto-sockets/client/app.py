@@ -5,12 +5,28 @@ import uuid
 import datetime
 import pandas as pd
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeoutError
 
 
 # Importa as classes do Protobuf geradas no momento do build
 import messages_pb2 # pyright: ignore[reportMissingImports]
-from dashboard_helpers import assess_analytics_value, build_history_chart, build_history_frame
+from city_map import (
+    CAMERA_PRESETS,
+    DISTRICTS,
+    FAMILY_META,
+    build_city_deck,
+    build_reference_fleet,
+    enrich_devices_for_map,
+    extract_selected_device_id,
+    get_district,
+)
+from dashboard_helpers import (
+    aggregate_device_metric_snapshot,
+    assess_analytics_value,
+    build_history_chart,
+    build_history_frame,
+    format_utc_timestamp,
+)
 from gateway_transport import GatewayTcpClient, TcpRequestResult, _GATEWAY_UNAVAILABLE_CODES
 from metric_catalog import DEVICE_METRICS_MAP, METRIC_ICONS, METRIC_OPTIONS, METRIC_UNITS
 
@@ -25,6 +41,7 @@ GATEWAY_PORT = int(os.getenv("GATEWAY_PORT", "5001"))
 # Evita probe TCP bloqueante a cada rerender do Streamlit.
 _GW_STATUS_TTL = 10.0
 _REQUEST_WORKERS = 4
+_FAST_RESPONSE_WAIT_SECS = 0.45
 
 
 def _format_transport_error(
@@ -114,13 +131,17 @@ def consume_tcp_task(task_key: str, label: str) -> tuple[TcpRequestResult, dict]
 
     future = task["future"]
     if not future.done():
-        elapsed = time.time() - task["started_at"]
-        st.info(f"{label} em andamento há {elapsed:.1f}s. A interface segue disponível.")
-        if st.button(f"Verificar {label}", key=f"{task_key}_poll"):
-            st.rerun()
-        return None
+        try:
+            result = future.result(timeout=_FAST_RESPONSE_WAIT_SECS)
+        except FutureTimeoutError:
+            elapsed = time.time() - task["started_at"]
+            st.info(f"{label} em andamento há {elapsed:.1f}s. A interface segue disponível.")
+            if st.button(f"Verificar {label}", key=f"{task_key}_poll"):
+                st.rerun()
+            return None
+    else:
+        result = future.result()
 
-    result = future.result()
     remember_gateway_transport_state(result)
     context = task["context"]
     del st.session_state[task_key]
@@ -254,6 +275,23 @@ if 'inspection_context' not in st.session_state:
     st.session_state.inspection_context = None
 if 'inspection_error' not in st.session_state:
     st.session_state.inspection_error = None
+#  Estado do Gêmeo Digital 2.5D (Nova Fortaleza)
+if 'reference_fleet' not in st.session_state:
+    st.session_state.reference_fleet = build_reference_fleet()
+if 'map_view_state' not in st.session_state:
+    st.session_state.map_view_state = dict(CAMERA_PRESETS["🏙️ Visão Geral (Nova Fortaleza)"])
+if 'map_active_preset' not in st.session_state:
+    st.session_state.map_active_preset = "🏙️ Visão Geral (Nova Fortaleza)"
+if 'last_pydeck_clicked_id' not in st.session_state:
+    st.session_state.last_pydeck_clicked_id = None
+if 'map_metric_overlay' not in st.session_state:
+    st.session_state.map_metric_overlay = None
+if 'map_metric_meta' not in st.session_state:
+    st.session_state.map_metric_meta = None
+if 'map_status_banner' not in st.session_state:
+    st.session_state.map_status_banner = None
+if 'map_QuickSeries' not in st.session_state:
+    st.session_state.map_QuickSeries = None
 
 # ====================================================================
 # SIDEBAR
@@ -280,12 +318,435 @@ with st.sidebar:
 
 st.divider()
 
-tab1, tab2, tab3, tab4 = st.tabs([
+tab_map, tab1, tab2, tab3, tab4 = st.tabs([
+    "🗺️ Mapa 2.5D (Nova Fortaleza)",
     "📡 Fontes de Dados (Descoberta)", 
     "⚙️ Painel de Atuação (Controle)", 
     "📊 Consultas Analíticas (OLAP)",
     "🔍 Inspeção Individual (Sensor)"
 ])
+
+# --------------------------------------------------------------------
+# ABA 0: Gêmeo Digital 2.5D — Nova Fortaleza
+# --------------------------------------------------------------------
+with tab_map:
+    is_live_fleet = bool(st.session_state.device_history)
+    source_devices = (
+        st.session_state.device_history
+        if is_live_fleet
+        else st.session_state.reference_fleet
+    )
+
+    # Consome sincronização disparada diretamente do mapa
+    completed_map_sync = consume_tcp_task("map_sync_task", "Sincronização do mapa 2.5D")
+    if completed_map_sync:
+        sync_res, _ = completed_map_sync
+        sync_resp = sync_res.response
+        if sync_resp and sync_resp.success:
+            st.session_state.device_history = [_device_to_dict(d) for d in sync_resp.devices]
+            st.session_state.map_status_banner = (
+                "success",
+                f"✓ Gêmeo digital sincronizado com {len(sync_resp.devices)} sensor(es) reais do Gateway.",
+            )
+        elif sync_resp:
+            st.session_state.map_status_banner = ("warning", f"⚠️ Gateway respondeu com alerta: {sync_resp.message}")
+        else:
+            st.session_state.map_status_banner = (
+                "error",
+                f"❌ {_format_transport_error(sync_res, 'sincronizar os sensores do mapa 2.5D')}",
+            )
+        st.rerun()
+
+    # Consome projeção OLAP das colunas 2.5D
+    completed_overlay = consume_tcp_task("map_overlay_task", "Projeção analítica 2.5D")
+    if completed_overlay:
+        ov_res, ov_ctx = completed_overlay
+        if ov_res.response is not None and ov_res.response.success:
+            snapshot = aggregate_device_metric_snapshot(ov_res.response.graph_points)
+            st.session_state.map_metric_overlay = snapshot
+            st.session_state.map_metric_meta = ov_ctx
+            st.session_state.map_status_banner = (
+                "success",
+                f"✓ Métrica `{ov_ctx['key']}` projetada em {len(snapshot)} dispositivo(s) na malha 2.5D.",
+            )
+        elif ov_res.response is not None:
+            st.session_state.map_status_banner = ("warning", f"⚠️ Sem amostras para projetar: {ov_res.response.message}")
+        else:
+            st.session_state.map_status_banner = (
+                "error",
+                f"❌ {_format_transport_error(ov_res, 'projetar leituras no mapa 2.5D', requires_gateway_db=True)}",
+            )
+        st.rerun()
+
+    # Consome comando remoto enviado pelo inspetor lateral do mapa
+    completed_map_cmd = consume_tcp_task("map_command_task", "Comando TCP pelo mapa")
+    if completed_map_cmd:
+        cmd_res, cmd_ctx = completed_map_cmd
+        cmd_resp = cmd_res.response
+        ts_label = datetime.datetime.now(datetime.timezone.utc).strftime("%H:%M:%S UTC")
+        if cmd_resp:
+            st.session_state.command_history.append({
+                "timestamp": ts_label,
+                "device": cmd_ctx["target_id"],
+                "command_id": cmd_ctx["command_id"],
+                "status": "✓ Aprovado" if cmd_resp.success else "✗ Recusado",
+                "message": cmd_resp.message,
+            })
+            if cmd_resp.success:
+                for dev in st.session_state.device_history:
+                    if dev["device_id"] == cmd_ctx["target_id"]:
+                        if cmd_ctx["update_status"]:
+                            dev["status"] = cmd_ctx["target_status"]
+                        dev["last_seen_timestamp"] = int(time.time())
+                        break
+                st.session_state.map_status_banner = ("success", f"✓ {cmd_resp.message}")
+            else:
+                st.session_state.map_status_banner = ("error", f"✗ {cmd_resp.message}")
+        else:
+            st.session_state.map_status_banner = (
+                "error",
+                f"❌ {_format_transport_error(cmd_res, 'atuar sobre o sensor selecionado')}",
+            )
+        st.rerun()
+
+    # Consome série rápida individual do painel do mapa
+    completed_quick_series = consume_tcp_task("map_series_task", "Série rápida do sensor")
+    if completed_quick_series:
+        qs_res, qs_ctx = completed_quick_series
+        if qs_res.response is not None and qs_res.response.success:
+            pts = [p for p in qs_res.response.graph_points if p.device_id == qs_ctx["device_id"]]
+            st.session_state.map_QuickSeries = {
+                "device_id": qs_ctx["device_id"],
+                "metric": qs_ctx["metric"],
+                "average": qs_res.response.analytics_result,
+                "points": pts,
+            }
+        elif qs_res.response is not None:
+            st.session_state.map_status_banner = ("warning", f"⚠️ {qs_res.response.message}")
+        else:
+            st.session_state.map_status_banner = (
+                "error",
+                f"❌ {_format_transport_error(qs_res, 'consultar série do sensor', requires_gateway_db=True)}",
+            )
+        st.rerun()
+
+    hdr_left, hdr_right = st.columns([3, 1])
+    with hdr_left:
+        st.subheader("🗺️ Gêmeo Digital 2.5D — Nova Fortaleza")
+        if is_live_fleet:
+            st.caption(
+                f"🟢 **Modo Ao Vivo:** exibindo **{len(source_devices)} dispositivos reais** registrados no Gateway. "
+                "Clique em qualquer torre para inspecionar ou comandar via TCP; arraste com o botão direito (ou Ctrl) para girar em 3D."
+            )
+        else:
+            st.caption(
+                "🟡 **Modo Maquete Interativa:** exibindo a topologia de referência com **66 sensores** distribuídos nos 6 distritos inspirados em Fortaleza. "
+                "Sincronize ao lado quando o Gateway estiver ativo para operar dados reais."
+            )
+    with hdr_right:
+        if st.button(
+            "🔄 Sincronizar com Gateway",
+            type="primary",
+            width="stretch",
+            disabled=is_tcp_task_pending("map_sync_task"),
+        ):
+            sync_req = messages_pb2.ClientRequest()
+            sync_req.type = messages_pb2.REQUEST_TYPE_LIST_DEVICES
+            submit_tcp_request("map_sync_task", sync_req, {})
+            st.rerun()
+
+    if st.session_state.map_status_banner:
+        b_kind, b_msg = st.session_state.map_status_banner
+        b_col, b_close = st.columns([11, 1])
+        with b_col:
+            {"success": st.success, "warning": st.warning, "error": st.error, "info": st.info}[b_kind](b_msg)
+        with b_close:
+            if st.button("✕", key="close_map_banner"):
+                st.session_state.map_status_banner = None
+                st.rerun()
+
+    # Barra de câmera, filtros e camadas 2.5D
+    ctrl_c1, ctrl_c2, ctrl_c3, ctrl_c4 = st.columns([1.4, 1.2, 1.2, 1.2])
+    with ctrl_c1:
+        preset_choice = st.selectbox(
+            "🎥 Enquadramento / Voo Rápido",
+            options=list(CAMERA_PRESETS.keys()),
+            index=list(CAMERA_PRESETS.keys()).index(st.session_state.map_active_preset),
+        )
+        if preset_choice != st.session_state.map_active_preset:
+            st.session_state.map_active_preset = preset_choice
+            st.session_state.map_view_state = dict(CAMERA_PRESETS[preset_choice])
+            st.rerun()
+
+    with ctrl_c2:
+        district_options = [("Todos os distritos", "all")] + [
+            (d.name, d.slug) for d in DISTRICTS.values()
+        ]
+        selected_district = st.selectbox(
+            "📍 Distrito Urbano",
+            options=district_options,
+            format_func=lambda item: item[0],
+        )[1]
+
+    with ctrl_c3:
+        family_options = [("Todas as 7 famílias", 0)] + [
+            (f"{meta['icon']} {meta['label']} ({meta['language']})", dtype)
+            for dtype, meta in FAMILY_META.items()
+            if dtype != messages_pb2.DEVICE_TYPE_AIR_QUALITY
+        ]
+        selected_family = st.selectbox(
+            "📡 Família de Sensor",
+            options=family_options,
+            format_func=lambda item: item[0],
+        )[1]
+
+    with ctrl_c4:
+        status_filter = st.selectbox(
+            "🚦 Filtro de Estado",
+            options=[
+                ("Todos os estados", 0),
+                ("🟢 Somente ONLINE", messages_pb2.STATUS_ON),
+                ("⚪ Somente OFFLINE", messages_pb2.STATUS_OFF),
+                ("🔴 Somente FALHA", messages_pb2.STATUS_ERROR),
+            ],
+            format_func=lambda item: item[0],
+        )[1]
+
+    opt_c1, opt_c2, opt_c3, opt_c4, opt_c5, opt_c6 = st.columns([1, 1, 1, 1, 1.8, 1.1])
+    dark_mode = opt_c1.toggle("🌙 Noite", value=True)
+    show_buildings = opt_c2.toggle("🏢 Prédios 2.5D", value=True)
+    show_hub_links = opt_c3.toggle("🔗 Arcos ao Hub", value=False)
+    show_labels = opt_c4.toggle("🏷️ Bairros", value=True)
+
+    overlay_choices = [("Altura padrão (Status/Família)", "")] + list(METRIC_OPTIONS)
+    chosen_overlay = opt_c5.selectbox(
+        "📊 Projeção Analítica nas Torres 2.5D",
+        options=overlay_choices,
+        format_func=lambda item: item[0],
+        label_visibility="collapsed",
+    )
+    with opt_c6:
+        if chosen_overlay[1] == "":
+            if st.session_state.map_metric_overlay is not None:
+                if st.button("Limpar Projeção", width="stretch"):
+                    st.session_state.map_metric_overlay = None
+                    st.session_state.map_metric_meta = None
+                    st.rerun()
+            else:
+                st.caption("Projeção OLAP: desligada")
+        else:
+            if st.button(
+                "Projetar 1h",
+                width="stretch",
+                disabled=is_tcp_task_pending("map_overlay_task"),
+            ):
+                ov_req = messages_pb2.ClientRequest()
+                ov_req.type = messages_pb2.REQUEST_TYPE_ANALYTICS_QUERY
+                ov_req.query_op = messages_pb2.OP_AVERAGE
+                ov_req.query_metric = chosen_overlay[1]
+                now_ts = int(time.time())
+                ov_req.end_timestamp = now_ts
+                ov_req.start_timestamp = now_ts - 3600
+                submit_tcp_request("map_overlay_task", ov_req, {
+                    "key": chosen_overlay[1],
+                    "label": chosen_overlay[0],
+                    "unit": METRIC_UNITS.get(chosen_overlay[1], ""),
+                })
+                st.rerun()
+
+    # Filtra dispositivos visíveis mantendo posicionamento determinístico da frota completa
+    overlay_meta = st.session_state.map_metric_meta or {}
+    all_enriched = enrich_devices_for_map(
+        source_devices,
+        selected_device_id=st.session_state.get("map_selected_device_id"),
+        metric_overlay=st.session_state.map_metric_overlay,
+        metric_unit=overlay_meta.get("unit", ""),
+        metric_label=overlay_meta.get("key", ""),
+    )
+    visible_rows = [
+        row for row in all_enriched
+        if (selected_district == "all" or row["district_slug"] == selected_district)
+        and (selected_family == 0 or row["type"] == selected_family)
+        and (status_filter == 0 or row["status"] == status_filter)
+    ]
+
+    col_canvas, col_inspector = st.columns([7, 4])
+
+    # Renderiza o canvas Pydeck ANTES do painel lateral para capturar cliques sem conflito de estado
+    with col_canvas:
+        deck = build_city_deck(
+            visible_rows,
+            view_state=st.session_state.map_view_state,
+            dark_mode=dark_mode,
+            show_buildings=show_buildings,
+            show_hub_links=show_hub_links,
+            show_labels=show_labels,
+        )
+        deck_state = st.pydeck_chart(
+            deck,
+            width="stretch",
+            height=560,
+            on_select="rerun",
+            selection_mode="single-object",
+            key="nova_fortaleza_25d",
+        )
+        clicked_device_id = extract_selected_device_id(deck_state)
+        if clicked_device_id and clicked_device_id != st.session_state.last_pydeck_clicked_id:
+            st.session_state.last_pydeck_clicked_id = clicked_device_id
+            st.session_state.map_selected_device_id = clicked_device_id
+            st.session_state.tab4_selected_device_id = clicked_device_id
+            clicked_obj = next((r for r in all_enriched if r["device_id"] == clicked_device_id), None)
+            if clicked_obj and clicked_obj["is_controllable"]:
+                st.session_state.selected_device_id = clicked_device_id
+            st.rerun()
+
+        st.caption(
+            "🧭 **Legenda das Torres:** "
+            "🌦️ Clima (C · Azul-Céu) · 💡 Postes (Lua · Âmbar) · 🚦 Semáforos (Java · Verde) · "
+            "📹 Câmeras (Python · Violeta) · 🅿️ Vagas (Go · Azul) · 🚰 Água (Rust · Turquesa) · "
+            "🗑️ Lixeiras (TS · Coral) · 🏛️ Anel Central = Paço Digital (Gateway & Hubs)."
+        )
+
+    with col_inspector:
+        st.markdown("#### 🔍 Inspetor & Atuação do Nó")
+        selectable_rows = visible_rows or all_enriched
+        selectable_ids = [row["device_id"] for row in selectable_rows]
+
+        if not selectable_ids:
+            st.info("Nenhum sensor corresponde aos filtros selecionados.")
+        else:
+            if st.session_state.get("map_selected_device_id") not in selectable_ids:
+                st.session_state.map_selected_device_id = selectable_ids[0]
+
+            chosen_id = st.selectbox(
+                "Nó Selecionado (clique no mapa ou escolha abaixo)",
+                options=selectable_ids,
+                key="map_selected_device_id",
+            )
+            focused = next(row for row in selectable_rows if row["device_id"] == chosen_id)
+            district_info = get_district(focused["district_slug"])
+
+            btn_fly, btn_reset = st.columns(2)
+            if btn_fly.button("🎯 Focar Câmera", width="stretch"):
+                st.session_state.map_view_state = {
+                    "longitude": focused["lon"],
+                    "latitude": focused["lat"],
+                    "zoom": 15.25,
+                    "pitch": 56.0,
+                    "bearing": -15.0,
+                }
+                st.rerun()
+            if btn_reset.button("🗺️ Visão Geral", width="stretch"):
+                st.session_state.map_active_preset = "🏙️ Visão Geral (Nova Fortaleza)"
+                st.session_state.map_view_state = dict(CAMERA_PRESETS["🏙️ Visão Geral (Nova Fortaleza)"])
+                st.rerun()
+
+            st.markdown(
+                f"**{focused['family_label']}** (`{focused['language']}`)\n\n"
+                f"- **Bairro:** {district_info.name} — *{district_info.subtitle}*\n"
+                f"- **Estado:** `{STATUS_MAP.get(focused['status'], focused['status_text'])}`\n"
+                f"- **Rede:** `{focused['endpoint']}`\n"
+                f"- **Posição:** `{focused['lat']:.5f}, {focused['lon']:.5f}`\n"
+                f"- **Projeção:** {focused['metric_display']}"
+            )
+
+            st.divider()
+            if focused["is_controllable"]:
+                st.markdown("**⚙️ Intervenção Direta no Dispositivo**")
+                mc1, mc2 = st.columns(2)
+                desired_on = mc1.toggle(
+                    "Dispositivo Ativo (ON)",
+                    value=(focused["status"] == messages_pb2.STATUS_ON),
+                    key=f"map_toggle_{chosen_id}",
+                )
+                desired_freq = mc2.slider(
+                    "Frequência (s)",
+                    min_value=1,
+                    max_value=60,
+                    value=5,
+                    key=f"map_freq_{chosen_id}",
+                )
+                target_status_enum = (
+                    messages_pb2.STATUS_ON if desired_on else messages_pb2.STATUS_OFF
+                )
+                if is_live_fleet:
+                    if st.button(
+                        "⚡ Transmitir Comando TCP",
+                        type="primary",
+                        width="stretch",
+                        disabled=is_tcp_task_pending("map_command_task"),
+                    ):
+                        cmd_req = messages_pb2.ClientRequest()
+                        cmd_req.type = messages_pb2.REQUEST_TYPE_SEND_COMMAND
+                        cmd_req.target_device_id = chosen_id
+                        cmd_msg = cmd_req.command_payload
+                        cmd_msg.command_id = f"MAP-{uuid.uuid4().hex[:6].upper()}"
+                        cmd_msg.timestamp = int(time.time())
+                        cmd_msg.target_device_id = chosen_id
+                        cmd_msg.update_status = True
+                        cmd_msg.target_status = target_status_enum
+                        cmd_msg.update_frequency = True
+                        cmd_msg.new_frequency_secs = int(desired_freq)
+                        submit_tcp_request("map_command_task", cmd_req, {
+                            "target_id": chosen_id,
+                            "command_id": cmd_msg.command_id,
+                            "update_status": True,
+                            "target_status": target_status_enum,
+                        })
+                        st.rerun()
+                else:
+                    if st.button("🧪 Simular Estado na Maquete", width="stretch"):
+                        for mock_dev in st.session_state.reference_fleet:
+                            if mock_dev["device_id"] == chosen_id:
+                                mock_dev["status"] = target_status_enum
+                                break
+                        st.session_state.map_status_banner = (
+                            "info",
+                            f"Maquete local atualizada: `{chosen_id}` → `{'ONLINE' if desired_on else 'OFFLINE'}`.",
+                        )
+                        st.rerun()
+            else:
+                st.caption("ℹ️ Este tipo de sensor transmite continuamente via UDP e não expõe porta TCP de atuação.")
+
+            if is_live_fleet:
+                st.divider()
+                st.markdown("**📈 Leitura Recente do Nó (1h)**")
+                node_metrics = DEVICE_METRICS_MAP.get(focused["type"], [focused["default_metric"]])
+                q_col1, q_col2 = st.columns([2, 1])
+                chosen_node_metric = q_col1.selectbox(
+                    "Métrica",
+                    options=node_metrics,
+                    key=f"map_metric_sel_{chosen_id}",
+                    label_visibility="collapsed",
+                )
+                if q_col2.button(
+                    "Consultar",
+                    width="stretch",
+                    disabled=is_tcp_task_pending("map_series_task"),
+                ):
+                    s_req = messages_pb2.ClientRequest()
+                    s_req.type = messages_pb2.REQUEST_TYPE_ANALYTICS_QUERY
+                    s_req.query_op = messages_pb2.OP_AVERAGE
+                    s_req.query_metric = chosen_node_metric
+                    s_req.target_device_id = chosen_id
+                    now_s = int(time.time())
+                    s_req.end_timestamp = now_s
+                    s_req.start_timestamp = now_s - 3600
+                    submit_tcp_request("map_series_task", s_req, {
+                        "device_id": chosen_id,
+                        "metric": chosen_node_metric,
+                    })
+                    st.rerun()
+
+                qs = st.session_state.map_QuickSeries
+                if qs and qs["device_id"] == chosen_id:
+                    qs_unit = METRIC_UNITS.get(qs["metric"], "")
+                    st.metric(
+                        f"Média 1h ({qs['metric']})",
+                        f"{qs['average']:.2f} {qs_unit}".strip(),
+                    )
+                    if qs["points"]:
+                        st.line_chart(build_history_chart(qs["points"]), width="stretch", height=180)
 
 # --------------------------------------------------------------------
 # ABA 1: Topologia de Descoberta
@@ -316,7 +777,7 @@ with tab1:
             )
         st.rerun()
 
-    if st.button("Atualizar Topologia de Rede", type="primary", use_container_width=True,
+    if st.button("Atualizar Topologia de Rede", type="primary", width="stretch",
                  disabled=is_tcp_task_pending("list_devices_task")):
         req = messages_pb2.ClientRequest()
         req.type = messages_pb2.REQUEST_TYPE_LIST_DEVICES
@@ -342,12 +803,12 @@ with tab1:
                     f"{d['ip_address']}:{d['control_port']}" if d["is_controllable"]
                     else f"{d['ip_address']} (Somente UDP)"
                 ),
-                "Permite Controle": "✓ Sim" if d["is_controllable"] else "✗ Não",
-                "Último ACK": datetime.datetime.fromtimestamp(d["last_seen_timestamp"]).strftime('%H:%M:%S')
-            })
+                    "Permite Controle": "✓ Sim" if d["is_controllable"] else "✗ Não",
+                    "Último ACK (UTC)": format_utc_timestamp(d["last_seen_timestamp"])
+                })
 
         df = pd.DataFrame(device_data)
-        st.dataframe(df, use_container_width=True, hide_index=True)
+        st.dataframe(df, width="stretch", hide_index=True)
 
         st.divider()
         col_graph, col_stats = st.columns([2, 1])
@@ -451,6 +912,11 @@ with tab2:
                             "Monitorar vagas (ON)": messages_pb2.STATUS_ON,
                             "Suspender monitoramento (OFF)": messages_pb2.STATUS_OFF,
                         }
+                    elif selected_device["type"] == messages_pb2.DEVICE_TYPE_WATER_SENSOR:
+                        status_options = {
+                            "Monitorar rede hídrica (ON)": messages_pb2.STATUS_ON,
+                            "Suspender telemetria hídrica (OFF)": messages_pb2.STATUS_OFF,
+                        }
                     else:
                         status_options = {
                             "Ativar dispositivo (ON)": messages_pb2.STATUS_ON,
@@ -517,7 +983,7 @@ with tab2:
                 if st.button(
                     "Transmitir Payload de Controle (TCP)",
                     type="primary",
-                    use_container_width=True,
+                    width="stretch",
                     disabled=command_pending,
                 ):
                     if not alterar_status and not alterar_freq:
@@ -565,7 +1031,7 @@ with tab2:
                     history_df = pd.DataFrame(st.session_state.command_history[-10:])
                     history_df = history_df[['timestamp', 'device', 'command_id', 'status', 'message']]
                     history_df.columns = ['Ocorrência', 'Endereço Lógico', 'Hash do Comando', 'Status Execução', 'Retorno I/O']
-                    st.dataframe(history_df.iloc[::-1], use_container_width=True, hide_index=True)
+                    st.dataframe(history_df.iloc[::-1], width="stretch", hide_index=True)
                 else:
                     st.info("📋 Tabela de auditoria vazia. Os comandos executados nesta sessão aparecerão aqui.")
 
@@ -589,7 +1055,12 @@ with tab3:
                                     format_func=lambda x: x[0])
 
     with c_time:
-        janela_horas = st.slider("Fatia Temporal Histórica (Horas passadas)", min_value=1, max_value=24, value=1)
+        janela_horas = st.select_slider(
+            "Fatia Temporal Histórica (Horas passadas)",
+            options=[1, 3, 6, 12, 24, 72, 168, 720],
+            value=1,
+            help="Até 1h: eventos brutos | Até 24h: rollup 1m | Até 168h (7d): rollup 5m | Até 720h (30d): rollup 1h.",
+        )
 
     completed_olap = consume_tcp_task("olap_task", "Query OLAP")
     if completed_olap:
@@ -607,7 +1078,7 @@ with tab3:
             )
         st.rerun()
 
-    if st.button("Disparar Query ao Gateway", type="primary", use_container_width=True,
+    if st.button("Disparar Query ao Gateway", type="primary", width="stretch",
                  disabled=is_tcp_task_pending("olap_task")):
         req = messages_pb2.ClientRequest()
         req.type = messages_pb2.REQUEST_TYPE_ANALYTICS_QUERY
@@ -668,7 +1139,7 @@ with tab3:
 
                 if len(resp.graph_points) > 0:
                     chart_pivot = build_history_chart(resp.graph_points)
-                    st.line_chart(chart_pivot, use_container_width=True, height=360)
+                    st.line_chart(chart_pivot, width="stretch", height=360)
                     st.caption("Horários em UTC; amostras do mesmo sensor e instante são agrupadas pela média.")
                 else:
                     st.info("📋 Base de dados desprovida de medições brutas no intervalo de amostragem requisitado.")
@@ -676,7 +1147,7 @@ with tab3:
             with col_metadata:
                 st.info(f"📋 **Estatística da Extração SQL:**\n\n{resp.result_metadata}\n\n**Escopo Analítico:**\n{janela_ctx} hora(s)")
                 st.caption(f"**Token de Assinatura (ID):** {resp.message_id}")
-                st.caption(f"**Geração do Report:** {datetime.datetime.fromtimestamp(resp.timestamp).strftime('%H:%M:%S')}")
+                st.caption(f"**Geração do Report:** {format_utc_timestamp(resp.timestamp)}")
         else:
             st.warning(f"⚠️ Restrição Computacional do Gateway: {resp.message}")
     elif resp is not None:
@@ -774,7 +1245,7 @@ with tab4:
                 )
             st.rerun()
 
-        if st.button("Executar Varredura do Sensor", type="primary", use_container_width=True,
+        if st.button("Executar Varredura do Sensor", type="primary", width="stretch",
                      disabled=is_tcp_task_pending("inspection_task")):
             req = messages_pb2.ClientRequest()
             req.type            = messages_pb2.REQUEST_TYPE_ANALYTICS_QUERY
@@ -857,7 +1328,7 @@ with tab4:
                         st.write(f"#### Comportamento do Sinal: **{ctx['metrica']}**")
                         st.line_chart(
                             build_history_chart(filtered_points),
-                            use_container_width=True,
+                            width="stretch",
                             height=350,
                         )
                         st.caption("Horários em UTC; amostras do mesmo instante são agrupadas pela média.")
@@ -872,7 +1343,7 @@ with tab4:
                             df_inspec[["Horário UTC", "value"]].rename(
                                 columns={"value": value_label}
                             ),
-                            use_container_width=True,
+                            width="stretch",
                             hide_index=True,
                         )
             elif resp:

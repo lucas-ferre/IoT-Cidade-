@@ -7,6 +7,12 @@ serviço autorizado no DNS da rede Docker. Telemetria exige uma descoberta váli
 e ainda vigente; o campo `ip_address` anunciado pelo sensor não escolhe o destino
 de nenhuma conexão.
 
+Além disso, `hub_sensores` escuta probes de redescoberta (`SMARTCITY_DISCOVERY_PROBE`)
+em UDP/5005: aceita unicamente pacotes provenientes do IPv4 autorizado de
+`GATEWAY_HOST`, aplica controle de taxa e retransmite o probe via multicast
+(`239.0.0.1:5005`) na interface da rede frontend (`smart_city_net`), permitindo
+que o gateway solicite redescoberta imediata sem abrir tráfego direto entre redes.
+
 O hub armazena o IP observado e a porta de controle original. Ele encaminha as
 descobertas controláveis com `control_port=5010`, mantendo o IP original apenas
 como informação. O gateway observa o IP do hub e envia a ele os comandos TCP. O
@@ -32,14 +38,18 @@ clientes locais adicionais precisam constar explicitamente em
 | `waste_` | `sensor_lixeiras` | 8 | 0, sem controle |
 
 Execute `python -m hubs.main sensores` ou `python -m hubs.main acesso`. O comando
-`python -m hubs.main healthcheck sensores` verifica TCP/5010; a opção `acesso`
-verifica TCP/5001. A conexão de healthcheck não envia nenhuma requisição da
-aplicação e não precisa de autorização para encaminhamento.
+`python -m hubs.main healthcheck sensores` inspeciona passivamente as tabelas de
+sockets do kernel (`/proc/net/tcp` e `/proc/net/udp` em containers Linux, cobrindo
+TCP/5010 e UDP/5000, 5002 e 5005); a opção `acesso` verifica TCP/5001. Essa
+verificação não abre conexões TCP locais nem contamina os contadores de auditoria.
 
 | Variável | Padrão | Finalidade |
 |---|---:|---|
-| `GATEWAY_HOST` | `gateway` | Serviço interno de destino; também autoriza a origem de comandos |
+| `GATEWAY_HOST` | `gateway` | Serviço interno de destino; autoriza origem de comandos e probes |
 | `HUB_BIND_HOST` | `0.0.0.0` | Endereço local de escuta |
+| `HUB_PROBE_PORT` | `5005` | Porta UDP de entrada de probes vindos do gateway |
+| `HUB_SENSOR_PROBE_PORT` | `5005` | Porta UDP multicast de saída para os sensores |
+| `MULTICAST_TTL` | `1` | Alcance multicast dos probes retransmitidos |
 | `ACCESS_ALLOWED_HOSTS` | `dashboard` | CSV de serviços/IPs autorizados no hub de acesso |
 | `HUB_MAX_CLIENTS` | 128 | Máximo de conexões simultâneas por hub |
 | `HUB_REQUEST_TIMEOUT_SECS` | 10 | Prazo de leitura, escrita e conexão |
@@ -51,6 +61,8 @@ aplicação e não precisa de autorização para encaminhamento.
 | `HUB_UDP_MAX_BYTES` | 16384 | Limite de datagrama UDP |
 | `HUB_MESSAGE_MAX_AGE_SECS` | 86400 | Idade máxima de envelopes |
 | `HUB_MESSAGE_MAX_FUTURE_SKEW_SECS` | 300 | Tolerância de relógio futuro |
+| `MAX_METRICS_PER_PAYLOAD` | 64 | Máximo de métricas aceitas em cada `DataPayload` |
+| `OLAP_MAX_QUERY_WINDOW_SECS` | 2592000 | Janela máxima aceita em consultas analíticas |
 | `HUB_DNS_REFRESH_SECS` | 15 | Intervalo de renovação das origens autorizadas |
 
 Comandos têm limites adicionais de 300 segundos de idade e 30 segundos no futuro,
@@ -61,8 +73,7 @@ origens do limitador são limitadas para manter o uso de memória previsível.
 Os logs JSON contêm `hub_id`, `event`, `reason`, `source_ip`, `device_id` e `count`.
 As cinco primeiras ocorrências de cada motivo e cada centésima ocorrência são
 registradas; os contadores incluem todos os pacotes e são publicados a cada
-renovação DNS. Os heartbeats dos sensores renovam seus registros nas duas redes
-sem depender do multicast emitido pelo gateway na rede interna.
+renovação DNS.
 
 Essa autorização usa origem de rede e perfil do serviço no laboratório isolado.
 O protocolo atual mantém TCP/UDP Protobuf sem assinatura criptográfica.

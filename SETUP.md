@@ -10,6 +10,7 @@ não é necessário instalar essas linguagens diretamente no host.
 |---|---|---|
 | Docker Engine + Compose v2 | Docker 24+ e Compose 2.20+ | `docker compose version` |
 | Podman + provider Compose | Suporte a builds, redes internas e healthchecks | `podman compose version` |
+| GitHub Codespaces | `.devcontainer/devcontainer.json` (Docker-in-Docker + Python 3.11) | `docker compose version` |
 
 No Windows, inicie Docker Desktop ou a máquina do Podman. A partir da raiz do
 repositório:
@@ -73,8 +74,8 @@ de 5001 no host não concede autorização automática.
 Os perfis do hub de sensores relacionam prefixo, tipo, porta nativa e serviço
 DNS autorizado. O IP observado precisa corresponder ao serviço. A topologia
 usa IPv4 e identidade de rede, sem assinatura ou credencial criptográfica.
-Heartbeats recuperam reinicializações; o multicast do gateway fica na backend
-e não atravessa automaticamente para sensores na frontend.
+Heartbeats periódicos e o relay autenticado de probes pelo `hub_sensores`
+recuperam reinicializações sem expor o gateway à rede frontend.
 
 ## 3. Matriz de ferramentas
 
@@ -201,9 +202,9 @@ Se `podman compose` não encontrar provider, configure `podman-compose` e
 .\projeto-sockets\scripts\podman-compose.ps1 up --build
 ```
 
-O Dockerfile de fallback em `projeto-sockets/Dockerfile` deve acompanhar os
-Dockerfiles específicos, inclusive os novos hubs, invasor, Rust e TypeScript.
-Verifique se o provider aplica `internal: true`, os perfis e healthchecks.
+Cada serviço possui seu próprio `Dockerfile` isolado (multi-stage onde aplicável),
+referenciado diretamente em `docker-compose.yml`. Verifique se o provider do Podman
+aplica `internal: true`, os perfis e healthchecks.
 
 ## 7. Diagnóstico
 

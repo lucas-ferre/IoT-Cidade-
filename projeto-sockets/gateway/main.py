@@ -69,6 +69,9 @@ TELEMETRY_SHUTDOWN_TIMEOUT_SECS = max(
     0.1, float(os.getenv("TELEMETRY_SHUTDOWN_TIMEOUT_SECS", "20"))
 )
 DISCOVERY_MAX_IN_FLIGHT = max(1, int(os.getenv("DISCOVERY_MAX_IN_FLIGHT", "256")))
+TELEMETRY_REORDER_WINDOW_SECS = max(
+    0, int(os.getenv("TELEMETRY_REORDER_WINDOW_SECS", "0"))
+)
 
 METRICS_RAW_RETENTION_SECS = max(0, int(os.getenv("METRICS_RAW_RETENTION_SECS", str(7 * 24 * 3600))))
 ROLLUP_1M_RETENTION_SECS = max(0, int(os.getenv("ROLLUP_1M_RETENTION_SECS", str(30 * 24 * 3600))))
@@ -172,9 +175,17 @@ VALID_QUERY_OPS = frozenset(
 )
 
 MULTICAST_GROUP          = "239.0.0.1"
-MULTICAST_PORT           = 5005
+MULTICAST_PORT           = int(os.getenv("MULTICAST_PORT", "5005"))
 DISCOVERY_PROBE_PAYLOAD  = b"SMARTCITY_DISCOVERY_PROBE"
 DISCOVERY_PROBE_INTERVAL_SECS = max(1.0, float(os.getenv("DISCOVERY_PROBE_INTERVAL_SECS", "15")))
+DISCOVERY_PROBE_TARGETS  = tuple(
+    target.strip()
+    for target in os.getenv("DISCOVERY_PROBE_TARGETS", "hub_sensores").split(",")
+    if target.strip()
+)
+DISCOVERY_PROBE_MULTICAST_ENABLED = (
+    os.getenv("DISCOVERY_PROBE_MULTICAST_ENABLED", "1").lower() not in {"0", "false", "no"}
+)
 MULTICAST_TTL            = max(1, int(os.getenv("MULTICAST_TTL", "1")))
 DEVICE_OFFLINE_TIMEOUT_SECS = max(1.0, float(os.getenv("DEVICE_OFFLINE_TIMEOUT_SECS", "45")))
 DEVICE_OFFLINE_CHECK_INTERVAL_SECS = max(1.0, float(os.getenv("DEVICE_OFFLINE_CHECK_INTERVAL_SECS", "5")))
@@ -652,19 +663,23 @@ async def persist_telemetry_batch(batch: list[TelemetryEnvelope]):
             async with db.execute("""
                 INSERT OR IGNORE INTO telemetry_messages (device_id, message_id, timestamp)
                 SELECT ?, ?, ?
-                WHERE ? >= COALESCE(
+                WHERE ? + ? >= COALESCE(
                     (SELECT last_timestamp FROM telemetry_state WHERE device_id = ?), 0
                 )
             """, (envelope.device_id, envelope.message_id, envelope.timestamp,
-                  envelope.timestamp, envelope.device_id)) as cursor:
+                  envelope.timestamp, TELEMETRY_REORDER_WINDOW_SECS, envelope.device_id)) as cursor:
                 inserted = cursor.rowcount
             if not inserted:
                 continue
             accepted.append(envelope)
+            # Limitar o checkpoint ao relógio atual impede que um pacote com
+            # pequeno skew futuro bloqueie leituras legítimas subsequentes.
+            checkpoint_ts = min(envelope.timestamp, now)
             await db.execute("""
                 INSERT INTO telemetry_state (device_id, last_timestamp) VALUES (?, ?)
-                ON CONFLICT(device_id) DO UPDATE SET last_timestamp = excluded.last_timestamp
-            """, (envelope.device_id, envelope.timestamp))
+                ON CONFLICT(device_id) DO UPDATE SET
+                    last_timestamp = MAX(telemetry_state.last_timestamp, excluded.last_timestamp)
+            """, (envelope.device_id, checkpoint_ts))
 
         # A telemetria pode preceder a descoberta. O registro inicial não apaga
         # capacidades de controle já anunciadas por um dispositivo existente.
@@ -950,24 +965,61 @@ class DiscoveryUDPProtocol(asyncio.DatagramProtocol):
             log.error("Falha na decodificação de datagrama de Descoberta %s: %s", addr, e)
 
 
+def _parse_probe_target(raw_target: str, default_port: int) -> tuple[str, int]:
+    if ":" in raw_target:
+        host, port_text = raw_target.rsplit(":", 1)
+        return host.strip(), int(port_text)
+    return raw_target.strip(), default_port
+
+
+async def send_discovery_probes_once(sock: socket.socket) -> int:
+    """Envia probes de descoberta aos hubs unicast configurados e/ou ao grupo multicast."""
+    loop = asyncio.get_running_loop()
+    dispatched = 0
+    last_error: OSError | None = None
+
+    for raw_target in DISCOVERY_PROBE_TARGETS:
+        try:
+            host, port = _parse_probe_target(raw_target, MULTICAST_PORT)
+            infos = await asyncio.wait_for(
+                loop.getaddrinfo(host, port, family=socket.AF_INET, type=socket.SOCK_DGRAM),
+                timeout=1.5,
+            )
+            addresses = sorted({info[4][0] for info in infos})
+            for address in addresses:
+                sock.sendto(DISCOVERY_PROBE_PAYLOAD, (address, port))
+                dispatched += 1
+                log.debug("Probe de descoberta enviado ao hub %s (%s:%d).", host, address, port)
+        except (OSError, ValueError, asyncio.TimeoutError) as exc:
+            if isinstance(exc, OSError):
+                last_error = exc
+            log.debug("Destino unicast de probe '%s' indisponível: %s", raw_target, exc)
+
+    if DISCOVERY_PROBE_MULTICAST_ENABLED:
+        try:
+            sock.sendto(DISCOVERY_PROBE_PAYLOAD, (MULTICAST_GROUP, MULTICAST_PORT))
+            dispatched += 1
+            log.debug("Probe de descoberta enviado para %s:%d.", MULTICAST_GROUP, MULTICAST_PORT)
+        except OSError as exc:
+            last_error = exc
+            log.debug("Probe multicast %s:%d não enviado: %s", MULTICAST_GROUP, MULTICAST_PORT, exc)
+
+    if dispatched == 0 and last_error is not None:
+        log.warning("Falha ao enviar probe de descoberta: %s", last_error)
+    return dispatched
+
+
 async def multicast_discovery_probe_loop():
     """Solicita periodicamente que sensores reanunciem a própria topologia."""
     await asyncio.sleep(2.0)
 
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP) as sock:
-            sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, MULTICAST_TTL)
+            with suppress(OSError):
+                sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, MULTICAST_TTL)
 
             while True:
-                try:
-                    sock.sendto(DISCOVERY_PROBE_PAYLOAD, (MULTICAST_GROUP, MULTICAST_PORT))
-                    log.debug(
-                        "Probe de descoberta enviado para %s:%d.",
-                        MULTICAST_GROUP, MULTICAST_PORT,
-                    )
-                except OSError as exc:
-                    log.warning("Falha ao enviar probe de descoberta: %s", exc)
-
+                await send_discovery_probes_once(sock)
                 await asyncio.sleep(DISCOVERY_PROBE_INTERVAL_SECS)
     except asyncio.CancelledError:
         raise
