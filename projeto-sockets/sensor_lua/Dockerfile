@@ -1,17 +1,17 @@
 FROM ubuntu:24.04
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get install -y \
     lua5.4 \
     liblua5.4-dev \
     luarocks \
     build-essential \
     protobuf-compiler \
-    && luarocks --lua-version=5.4 install lua-protobuf \
+    && rm -rf /var/lib/apt/lists/*
+
+RUN luarocks --lua-version=5.4 install lua-protobuf \
     && luarocks --lua-version=5.4 install luasocket \
     && luarocks --lua-version=5.4 install luaposix \
-    && apt-get purge -y --auto-remove build-essential liblua5.4-dev \
-    && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10004 --create-home sensor
+    && useradd --uid 10004 --create-home sensor
 
 WORKDIR /app
 
