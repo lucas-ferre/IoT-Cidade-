@@ -3,6 +3,7 @@ FROM ubuntu:24.04
 RUN apt-get update && apt-get install -y \
     lua5.4 \
     liblua5.4-dev \
+    lua-posix \
     luarocks \
     build-essential \
     protobuf-compiler \
@@ -10,8 +11,7 @@ RUN apt-get update && apt-get install -y \
 
 RUN luarocks --lua-version=5.4 install lua-protobuf \
     && luarocks --lua-version=5.4 install luasocket \
-    && luarocks --lua-version=5.4 install luaposix \
-    && useradd --uid 10004 --create-home sensor
+    && useradd -m -u 10004 sensor
 
 WORKDIR /app
 
@@ -24,5 +24,7 @@ RUN protoc --descriptor_set_out=messages.pb messages.proto \
     && chown -R 10004:10004 /app
 
 USER sensor
+RUN eval $(luarocks --lua-version=5.4 path) \
+    && lua5.4 -e 'local socket = require("socket"); local pb = require("pb"); local sig = require("posix.signal"); assert(socket.udp and pb.loadfile("messages.pb") and sig.SIGTERM and sig.SIGINT)'
 EXPOSE 5006
 CMD ["sh", "-c", "eval $(luarocks --lua-version=5.4 path) && exec lua5.4 sensor.lua"]

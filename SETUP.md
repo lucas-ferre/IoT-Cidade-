@@ -82,11 +82,11 @@ recuperam reinicializações sem expor o gateway à rede frontend.
 | Linguagem/componente | Dependências de desenvolvimento |
 |---|---|
 | Python 3.11: gateway | `gateway/requirements.txt`: `aiosqlite`, `protobuf` |
-| Python 3.11: dashboard | `client/requirements.txt`: `streamlit`, `pandas`, `protobuf` |
+| Python 3.11: dashboard | `client/requirements.txt`: `streamlit`, `pandas`, `pydeck`, `protobuf` |
 | Python 3.11: câmera, hubs, invasor | Manifestos das três pastas; `protobuf` |
 | C11/POSIX | Compilador, pthreads, `protobuf-c-compiler`, `libprotobuf-c-dev`, libm |
-| Java 21 | JDK para build; JRE e `protobuf-java-3.25.1.jar` para execução |
-| Lua 5.4 | LuaRocks, `lua-protobuf`, `luasocket`, `luaposix` |
+| Java 21 | JDK para build; JRE e `protobuf-java-3.25.5.jar` para execução |
+| Lua 5.4 | `lua-posix` (APT), LuaRocks, `lua-protobuf`, `luasocket` |
 | Go 1.23 | `sensor_go/go.mod`, `go.sum`, `protoc` e `protoc-gen-go` |
 | Rust 1.90+ | Cargo, `sensor_rust/Cargo.lock`, `prost`, compilador Protobuf empacotado |
 | TypeScript / Node 22.18+ | Remoção de tipos nativa; sem dependências npm |
