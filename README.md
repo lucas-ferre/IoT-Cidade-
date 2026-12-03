@@ -127,12 +127,6 @@ cd projeto-sockets
 docker compose up --build --detach --wait --wait-timeout 240
 ```
 
-Para explorar apenas a **Maquete 2.5D** em segundos sem aguardar o build dos containers, o Codespace já pré-instala os bindings Python:
-
-```bash
-streamlit run projeto-sockets/client/app.py --server.port=8501 --server.address=0.0.0.0 --server.headless=true
-```
-
 Para verificar o caminho completo
 das sete famílias até o banco, incluindo um comando ao sensor Rust:
 

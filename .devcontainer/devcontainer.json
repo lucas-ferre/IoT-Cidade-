@@ -1,17 +1,11 @@
 {
-  "name": "Smart City — Nova Fortaleza (Docker Compose)",
-  "image": "mcr.microsoft.com/devcontainers/python:1-3.11-bookworm",
+  "name": "Smart City - Nova Fortaleza",
+  "image": "mcr.microsoft.com/devcontainers/base:ubuntu-24.04",
   "features": {
     "ghcr.io/devcontainers/features/docker-in-docker:2": {
       "moby": false,
-      "dockerDashComposeVersion": "v2",
-      "installDockerBuildx": true
+      "dockerDashComposeVersion": "none"
     }
-  },
-  "hostRequirements": {
-    "cpus": 4,
-    "memory": "8gb",
-    "storage": "32gb"
   },
   "containerEnv": {
     "COMPOSE_PARALLEL_LIMIT": "3",
@@ -34,20 +28,12 @@
       "onAutoForward": "ignore"
     }
   },
-  "postCreateCommand": "python -m pip install --no-cache-dir --quiet 'grpcio-tools>=1.70.0,<2.0' -r projeto-sockets/gateway/requirements.txt -r projeto-sockets/client/requirements.txt -r projeto-sockets/sensor_python/requirements.txt -r projeto-sockets/hubs/requirements.txt -r projeto-sockets/sensor_intruder/requirements.txt && python -m grpc_tools.protoc -I=projeto-sockets/common --python_out=projeto-sockets/gateway --python_out=projeto-sockets/client --python_out=projeto-sockets/sensor_python projeto-sockets/common/messages.proto",
   "customizations": {
     "vscode": {
       "extensions": [
         "ms-python.python",
         "ms-azuretools.vscode-docker"
-      ],
-      "settings": {
-        "python.analysis.extraPaths": [
-          "projeto-sockets/client",
-          "projeto-sockets/gateway",
-          "projeto-sockets"
-        ]
-      }
+      ]
     }
   }
 }
