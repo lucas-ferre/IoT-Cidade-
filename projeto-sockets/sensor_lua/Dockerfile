@@ -11,7 +11,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && luarocks --lua-version=5.4 install luaposix \
     && apt-get purge -y --auto-remove build-essential liblua5.4-dev \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --uid 10004 --no-create-home sensor
+    && useradd --system --uid 10004 --create-home sensor
 
 WORKDIR /app
 

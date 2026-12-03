@@ -103,6 +103,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.90.0'
+          components: rustfmt
 
       - name: Validate Rust water sensor
         working-directory: projeto-sockets/sensor_rust
@@ -112,7 +113,7 @@ jobs:
           cargo build --locked
 
       - name: Clean generated host artifacts before Docker build
-        run: rm -rf gateway/messages_pb2.py client/messages_pb2.py sensor_python/messages_pb2.py sensor_go/proto
+        run: rm -rf gateway/messages_pb2.py client/messages_pb2.py sensor_python/messages_pb2.py sensor_go/proto sensor_rust/target
 
       - name: Build service images
         run: docker compose build
